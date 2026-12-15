@@ -19,8 +19,6 @@ permissions:
   contents: read
 
 env:
-  # coro 0be5ab2：core 逐字节校验的基线（再叠加 tools/coro-patches/ 下的 01/02/03 补丁）
-  CORO_COMMIT: 0be5ab2f1b72be3755d8d13fb02d4bf32f652539
   # asio 1.39.0（190a8d8）：tests/asio_parity 与 asio 基准的对照组
   ASIO_COMMIT: 190a8d8daf1cc62909b4e0c72ff491ba264ca98e
 
@@ -30,16 +28,40 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Read pinned coro revision
+        id: coro
+        run: echo "commit=$(cat tools/coro-commit.txt)" >> "$GITHUB_OUTPUT"
       - name: Checkout coro
         uses: actions/checkout@v4
         with:
           repository: lvyues1994/coro
-          ref: ${{ env.CORO_COMMIT }}
+          ref: ${{ steps.coro.outputs.commit }}
           path: _deps/coro
       - name: Verify core / fixtures / legacy tests are verbatim
         env:
           CORO_REPO: ${{ github.workspace }}/_deps/coro
         run: tools/verify-core-verbatim.sh
+
+  coro-no-exceptions:
+    name: coro / ${{ matrix.cxx }} / no exceptions
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        cxx: [g++-14, clang++-18]
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14 clang-18
+      - name: Configure
+        run: cmake --preset debug -B build/coro-no-exceptions -DCO2_TEST_NO_EXCEPTIONS=ON
+      - name: Build coro tests
+        run: cmake --build build/coro-no-exceptions --target tests/legacy/all --parallel
+      - name: Test coro
+        run: ctest --test-dir build/coro-no-exceptions/tests/legacy --parallel 4 --timeout 300 --no-tests=error --output-on-failure
 
   test:
     # 每个配置都包含：单元/契约/legacy/差分/asio 对照/压力测试；头文件自包含检查（ctest 的

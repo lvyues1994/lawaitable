@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "co2/config.hpp"
+#include "co2/detail/value_traits.hpp"
 
 // co2：与 C++20 [thread.stoptoken] 同形的协作式取消：stop_source / stop_token /
 // stop_callback。语义逐条对齐标准：
@@ -26,6 +27,13 @@
 //
 // 与标准的差别：stop_callback 的 Callback 默认为 std::function<void()>——C++14 没有
 // CTAD，lambda 的类型无法拼写。
+
+// 测试钩子：stopPossible() 两次原子读之间的注入点。只有 tests/stop_token_race_tests.cpp
+// 在包含本文件之前定义它，用来确定性地复现"两次读之间最后一个 stop_source 请求停止并
+// 析构"的交错；其余情况下它是空语句。
+#ifndef CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK
+#define CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK() static_cast<void>(0)
+#endif
 
 namespace co2 {
 
@@ -77,8 +85,15 @@ struct StopState {
         return requested.load(std::memory_order_acquire);
     }
 
+    // 先读 sources 再读 requested。反过来读时，最后一个 stop_source 可能恰好在两次读之间
+    // request_stop() 并析构：读到 requested == false、随后 sources == 0，stop_possible()
+    // 误报为假，正在构造的 stop_callback 就此不注册，已经请求的停止永远不会调用它。
+    // 按现在的顺序：读到 sources == 0 时，这次 acquire 读与最后一次 acq_rel 递减同步，
+    // 而 request_stop() 先于那次递减，所以随后读 requested 一定看得到它。
     bool stopPossible() const noexcept {
-        return stopRequested() || sources.load(std::memory_order_acquire) != 0U;
+        auto const hasSource = sources.load(std::memory_order_acquire) != 0U;
+        CO2_DETAIL_STOP_POSSIBLE_TEST_HOOK();
+        return hasSource || stopRequested();
     }
 
     bool requestStop() noexcept {
@@ -275,22 +290,25 @@ struct stop_source {
 template <class Callback> struct stop_callback : private detail::StopCallbackNode {
     using callback_type = Callback;
 
+    // callback 用圆括号初始化，与 std::stop_callback 的"direct-non-list-initializes"一致，
+    // 也与约束里的 is_constructible 一致（codex6 扫描）：花括号会在 Callback 带
+    // initializer_list 构造函数时选中它。
+
     template <class C, class = typename std::enable_if<
                            std::is_constructible<Callback, C>::value>::type>
     explicit stop_callback(stop_token const& token_, C&& callback_) noexcept(
-        std::is_nothrow_constructible<Callback, C>::value)
-        : detail::StopCallbackNode{&invokeThunk}, token{token_}, callback{
-                                                                     std::forward<C>(
-                                                                         callback_)} {
+        detail::IsNothrowConstructible<Callback, C>::value)
+        : detail::StopCallbackNode{&invokeThunk}, token{token_},
+          callback(std::forward<C>(callback_)) {
         attach();
     }
 
     template <class C, class = typename std::enable_if<
                            std::is_constructible<Callback, C>::value>::type>
     explicit stop_callback(stop_token&& token_, C&& callback_) noexcept(
-        std::is_nothrow_constructible<Callback, C>::value)
+        detail::IsNothrowConstructible<Callback, C>::value)
         : detail::StopCallbackNode{&invokeThunk}, token{std::move(token_)},
-          callback{std::forward<C>(callback_)} {
+          callback(std::forward<C>(callback_)) {
         attach();
     }
 
@@ -338,6 +356,9 @@ struct EnvStopToken {
     EnvStopToken(EnvStopToken const&) = delete;
     EnvStopToken& operator=(EnvStopToken const&) = delete;
 
+    // 交出自己的那一份引用（或借用关系），变成空的。带着它的 awaiter 靠这个被搬进帧。
+    EnvStopToken(EnvStopToken&& other) noexcept : bits{other.bits} { other.bits = 0U; }
+
     ~EnvStopToken() { reset(); }
 
     // 接管 token 的那一份引用。
@@ -357,6 +378,12 @@ struct EnvStopToken {
 
     // 一个独立的、持有引用的 token：交给用户代码、stop_callback 或另起的根。
     stop_token get() const noexcept { return stop_token{state()}; }
+
+    // 有没有停止请求。没有令牌时为假。只读一次原子量，不碰引用计数。
+    bool stopRequested() const noexcept {
+        auto* const shared = state();
+        return shared != nullptr && shared->stopRequested();
+    }
 
     void reset() noexcept {
         if ((bits & ownedBit) != 0U) state()->release();

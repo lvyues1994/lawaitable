@@ -1,8 +1,8 @@
-// 问题 03 的回归（规格 §14.1）：补丁 03 不改变分配次数，并且 syncWait 的两种完成顺序都正确。
+// 问题 03 的回归（规格 §14.1）：验证分配次数与 syncWait 的两种完成顺序。
 //   syncWait(已就绪 Task)          每次 1 次分配（Task 帧）
 //   syncWait(Task{whenAll(2)})     每次 5 次分配（父帧 + 2 个子帧 + 超槽的 awaiter + StopState）
 //   spawn + run + join             每次 3 次分配（帧 + JoinState + StopState）
-// 另在 ThreadPool 上跑“先等待、后完成”的 syncWait（走 parked 分支）。
+// 另在 ThreadPool 上跑跨线程的 syncWait。
 //
 // TSan 运行时自己定义了全局 operator new（与这里的替换版本链接冲突），所以 TSan 构建下
 // 不替换、不计数，只跑行为检查；分配次数由其他配置验证。
@@ -77,7 +77,11 @@ template <class F> long allocationsPerOp(int ops, F&& op) {
 void* operator new(std::size_t n) {
     ++allocations;
     if (void* p = std::malloc(n != 0U ? n : 1U)) return p;
+#if CO2_HAS_EXCEPTIONS
     throw std::bad_alloc{};
+#else
+    std::abort();
+#endif
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -86,21 +90,21 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 int main() {
     long sum = 0;
     expectAllocations("syncWait(ready Task) allocations/op",
-                allocationsPerOp(1000, [&](int i) { sum += co2::syncWait(leaf(i)); }), 1);
+                allocationsPerOp(1000, [&](int i) { sum += co2::syncWait(leaf(i)).value(); }), 1);
     expectAllocations("syncWait(Task{whenAll(2 ready)}) allocations/op",
-                allocationsPerOp(1000, [&](int i) { sum += co2::syncWait(pairOf(i)); }), 5);
+                allocationsPerOp(1000, [&](int i) { sum += co2::syncWait(pairOf(i)).value(); }), 5);
     co2::ManualExecutor executor;
     expectAllocations("spawn+run+join allocations/op", allocationsPerOp(1000, [&](int i) {
                     auto handle = co2::spawn(executor, leaf(i));
                     executor.run();
-                    sum += handle.join();
+                    sum += handle.join().value();
                 }),
                 3);
     expectEqual("checksum", sum, 999L * 1000L / 2L * 4L);
     {
         co2::ThreadPool pool{2};
         long total = 0;
-        for (int i = 0; i != 200; ++i) total += co2::syncWait(onPool(pool, i));
+        for (int i = 0; i != 200; ++i) total += co2::syncWait(onPool(pool, i)).value();
         expectEqual("syncWait on ThreadPool (wait before finish)", total, 199L * 200L / 2L + 200L);
     }
     return failures == 0 ? 0 : 1;

@@ -16,11 +16,19 @@ struct ReadyAwaiter {
 };
 
 struct Wrapped {
+#if defined(__cpp_impl_coroutine)
+    ReadyAwaiter operator co_await() const noexcept { return ReadyAwaiter{1}; }
+#else
     ReadyAwaiter operator_co_await() const noexcept { return ReadyAwaiter{1}; }
+#endif
 };
 
 #ifdef CO2_EXPECT_COMPILE_FAILURE
+#if defined(__cpp_impl_coroutine)
+inline ReadyAwaiter operator co_await(Wrapped) noexcept { return ReadyAwaiter{2}; }
+#else
 inline ReadyAwaiter operator_co_await(Wrapped) noexcept { return ReadyAwaiter{2}; }
+#endif
 #endif
 
 } // namespace sample

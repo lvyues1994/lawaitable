@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 用法：tools/verify-core-verbatim.sh   （在仓库根目录运行）
 # 校验规格 §15.4 第 5 条：
-#   core 文件相对 coro 0be5ab2+01/02/03 只有 include 路径改写；
+#   core 文件相对 coro-commit.txt 指定的提交 + 补丁 02 只有 include 路径改写；
 #   夹具头文件、legacy 测试逐字节相同；转发头只有两行固定内容。
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)

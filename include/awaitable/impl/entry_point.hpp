@@ -163,13 +163,15 @@ class entry_frame_impl final : public entry_frame_base<Executor>, private Storag
     template <class H>
     entry_frame_impl(Executor const& ex, awaitable<T, Executor> user, H&& handler)
         : base{ex}, user_{std::move(user)}, handler_(std::forward<H>(handler)) {
-        this->block_.header = co2::detail::FrameHeader{&destroy_entry, &step_entry, false, false};
+        this->block_.header =
+            co2::detail::FrameHeader{&destroy_entry, &step_entry, co2::detail::FrameState::suspended};
     }
     template <class H>
     entry_frame_impl(Storage storage, Executor const& ex, cancellation_slot parent, awaitable<T, Executor> user,
                      H&& handler)
         : base{ex, parent}, Storage(storage), user_{std::move(user)}, handler_(std::forward<H>(handler)) {
-        this->block_.header = co2::detail::FrameHeader{&destroy_entry, &step_entry, false, false};
+        this->block_.header =
+            co2::detail::FrameHeader{&destroy_entry, &step_entry, co2::detail::FrameState::suspended};
     }
     ~entry_frame_impl() {
         if (bridge_ != nullptr) {

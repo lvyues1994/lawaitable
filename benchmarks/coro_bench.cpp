@@ -89,14 +89,14 @@ int main() {
         for (long i = 0; i != n; ++i) { auto a = leaf(static_cast<int>(i)); }
         w.stop(n);
     }
-    sink = co2::syncWait(await_child(2000000));
-    sink = co2::syncWait(await_nested(2000));
+    sink = co2::syncWait(await_child(2000000)).value();
+    sink = co2::syncWait(await_nested(2000)).value();
     {
         co2::ManualExecutor executor;
         for (long i = 0; i != bench::warmup; ++i) {
             auto h = co2::spawn(executor, leaf(1));
             executor.run();
-            sink = h.join();
+            sink = h.join().value();
         }
         long const n = 1000000;
         bench::window w{"co_spawn"};
@@ -104,11 +104,11 @@ int main() {
         for (long i = 0; i != n; ++i) {
             auto h = co2::spawn(executor, leaf(1));
             executor.run();
-            sink = h.join();
+            sink = h.join().value();
         }
         w.stop(n);
     }
-    sink = co2::syncWait(generator_1000(2000));
-    sink = co2::syncWait(and_ready(300000));
+    sink = co2::syncWait(generator_1000(2000)).value();
+    sink = co2::syncWait(and_ready(300000)).value();
     return 0;
 }

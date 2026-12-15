@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "co2/as_result.hpp"
 #include "co2/callback.hpp"
 #include "co2/coroutine.hpp"
 #include "co2/detail/await_slot.hpp"
@@ -49,8 +50,13 @@ namespace {
 
 std::atomic<long> allocations{0};
 std::atomic<long> allocatedBytes{0};
+std::atomic<long> deallocations{0};
 
 long allocationsSoFar() noexcept { return allocations.load(std::memory_order_relaxed); }
+
+long deallocationsSoFar() noexcept {
+    return deallocations.load(std::memory_order_relaxed);
+}
 
 long bytesSoFar() noexcept { return allocatedBytes.load(std::memory_order_relaxed); }
 
@@ -98,6 +104,20 @@ void generatorIterationDoesNotAllocate() {
     CHECK(total == 10000L * 9999L / 2L);
 }
 
+auto yieldsNestedGeneratorRvalueRef(co2::Generator<int>&& inner)
+    CO2_BEG(co2::Generator<int>, (inner)) {
+    CO2_YIELD((co2::detail::ElementsOf<co2::Generator<int>&&>{std::move(inner)}));
+}
+CO2_END
+
+void elementsOfRvalueGeneratorAdoptsDirectlyWithoutWrapperFrame() {
+    auto inner = counting(5);
+    auto outer = yieldsNestedGeneratorRvalueRef(std::move(inner));
+    int sum = 0;
+    CHECK_ALLOCATIONS(0, for (auto value : outer) sum += value);
+    CHECK(sum == 10);
+}
+
 auto leaf(int v) CO2_BEG(co2::Task<int>, (v)) { CO2_RETURN(v); }
 CO2_END
 
@@ -111,6 +131,27 @@ void taskCreationIsExactlyOneAllocationPerFrame() {
     CHECK_ALLOCATIONS(1, { auto task = leaf(1); });
     // 外层帧 + 子帧 = 2；syncWait 自身不分配（续体帧在栈上）。
     CHECK_ALLOCATIONS(2, CHECK(co2::syncWait(awaitsLeaf(2)) == 2));
+}
+
+auto movesSelfOwner(co2::Task<int>& source, co2::Task<int>& dest, int value)
+    CO2_BEG(co2::Task<int>, (source, dest, value)) {
+    dest = std::move(source);
+    CO2_RETURN(value);
+}
+CO2_END
+
+void syncWaitOfAsResultTaskAddsNoFrame() {
+    // 只有 Task 自己的帧。syncWait(awaitable) 的通用重载会为非 Task 的 awaitable 再包
+    // 一层协程；asResult(Task) 有专门的重载，直接读 Task 的结果（左值与右值 Task 相同）。
+    CHECK_ALLOCATIONS(1, CHECK(co2::syncWait(co2::asResult(leaf(2)))->value() == 2));
+    auto lvalueTask = leaf(3);
+    CHECK_ALLOCATIONS(0, CHECK(co2::syncWait(co2::asResult(lvalueTask))->value() == 3));
+    co2::Task<int> source;
+    co2::Task<int> dest;
+    source = movesSelfOwner(source, dest, 42);
+    CHECK_ALLOCATIONS(0, CHECK(co2::syncWait(co2::asResult(source))->value() == 42));
+    CHECK(not static_cast<bool>(source));
+    CHECK(static_cast<bool>(dest));
 }
 
 auto hops(co2::Scheduler& scheduler, int count)
@@ -169,7 +210,7 @@ void whenAllTupleAllocatesChildFramesStopStateAndAwaiterSlot() {
     // 3 个子帧 + 1 个 stop 状态 + 1 次 awaiter 槽回落（awaiter 内嵌每个 child
     // 的续体帧， 远大于 64 字节的内联槽）；syncWait(awaitable) 另需 1 个包装 Task 帧。
     CHECK_ALLOCATIONS(6, {
-        auto const results = co2::syncWait(co2::whenAll(leaf(1), leaf(2), leaf(3)));
+        auto const results = *co2::syncWait(co2::whenAll(leaf(1), leaf(2), leaf(3)));
         CHECK(std::get<0>(results) + std::get<1>(results) + std::get<2>(results) == 6);
     });
 }
@@ -185,23 +226,26 @@ void whenAllInsideATaskAllocatesChildFramesStopStateAndAwaiterSlot() {
     CHECK_ALLOCATIONS(5, CHECK(co2::syncWait(awaitsWhenAll()) == 3));
 }
 
-// CallbackAwaitable<T> 的布局：MoveOnlyFunction（4 指针）+ 句柄 + T + 原子状态字 +
-// exception_ptr，四个标志共用一个状态字，结果不带自己的 engaged 标志。int 与 void 的
-// awaiter 在 exception_ptr 为 1 指针（libstdc++/libc++）或 2 指针（MSVC）时都放得进
-// 8 指针的内联 awaiter 槽；超过 4 字节的 T 在 MSVC 上回落到堆，见下方的 largeResult。
-template <class T>
-using CallbackAwaiterSize =
-    std::integral_constant<std::size_t, 5U * sizeof(void*) + sizeof(T) +
-                                            sizeof(std::atomic<unsigned>) +
-                                            sizeof(std::exception_ptr)>;
-static_assert(sizeof(co2::CallbackAwaitable<int>) == CallbackAwaiterSize<int>::value,
-              "CallbackAwaitable<int> must carry no padding beyond its five words");
-static_assert(sizeof(co2::CallbackAwaitable<void>) <= CallbackAwaiterSize<int>::value,
-              "CallbackAwaitable<void> must be no larger than the int one");
+// CallbackAwaitable<T> 的布局：MoveOnlyFunction（4 指针）+ 句柄 + 结果 + 原子状态字。
+// 结果的三种形态——值、错误码、捕获的异常——共用一块存储，哪一种活着由状态字里的标志
+// 说明；这块存储至少有一个 std::error_code 那么大（2 个指针）。所以结果不超过 2 个指针
+// 宽的 awaiter 都正好是 8 个指针，放得进内联 awaiter 槽，exception_ptr 是 1 个指针
+// （libstdc++ / libc++）还是 2 个（MSVC）都一样。
+struct TwoWords {
+    void const* words[2];
+};
+static_assert(sizeof(co2::CallbackAwaitable<int>) == 8U * sizeof(void*),
+              "CallbackAwaitable<int> must be exactly eight words");
+static_assert(sizeof(co2::CallbackAwaitable<void>) == 8U * sizeof(void*),
+              "CallbackAwaitable<void> must be exactly eight words");
+static_assert(sizeof(co2::CallbackAwaitable<TwoWords>) == 8U * sizeof(void*),
+              "a two-word result must share its storage with the error");
 static_assert(co2::detail::AwaitSlot<>::isInline<co2::CallbackAwaitable<int>>(),
               "CallbackAwaitable<int> must stay within the inline awaiter slot");
 static_assert(co2::detail::AwaitSlot<>::isInline<co2::CallbackAwaitable<void>>(),
               "CallbackAwaitable<void> must stay within the inline awaiter slot");
+static_assert(co2::detail::AwaitSlot<>::isInline<co2::CallbackAwaitable<TwoWords>>(),
+              "a two-word result must stay within the inline awaiter slot");
 
 auto viaCallback(int v) CO2_BEG(co2::Task<int>, (v), int got{};) {
     // 闭包只捕获 this：落在 MoveOnlyFunction 的内联缓冲里，不分配。
@@ -255,7 +299,7 @@ CO2_END
 
 void oversizedCallbackAwaiterFallsBackToOneHeapAllocation() {
     // 帧 1 + awaiter 槽回落 1。
-    CHECK_ALLOCATIONS(2, CHECK(co2::syncWait(viaWideCallback()).words[7] == &wideSentinel));
+    CHECK_ALLOCATIONS(2, CHECK(co2::syncWait(viaWideCallback())->words[7] == &wideSentinel));
 }
 
 auto viaCallbackWithLargeClosure(std::unique_ptr<int> payload, int a, int b)
@@ -314,6 +358,18 @@ auto countingTask(int limit) CO2_BEG(co2::Task<int>, (limit), int index{};) {
 }
 CO2_END
 
+auto yieldsWideLvalue(WideResult& item)
+    CO2_BEG(co2::Generator<WideResult&>, (item)) {
+    CO2_YIELD(item);
+}
+CO2_END
+
+auto yieldsWideConstLvalue(WideResult const& item)
+    CO2_BEG(co2::Generator<WideResult const&>, (item)) {
+    CO2_YIELD(item);
+}
+CO2_END
+
 void framesCarryNoUnusedFixedOverhead() {
     auto tag = 0;
     auto const defaultBytes = bytesAllocatedBy([] { auto task = leaf(1); });
@@ -331,6 +387,15 @@ void framesCarryNoUnusedFixedOverhead() {
     auto const generatorBytes = bytesAllocatedBy([] { auto generator = counting(1); });
     auto const taskBytes = bytesAllocatedBy([] { auto task = countingTask(1); });
     CHECK(generatorBytes < taskBytes);
+
+    // 非 const 左值引用生成器只保存元素指针，不在帧内为元素预留 ResultStorage。
+    WideResult wide{};
+    auto const wideLvalueGeneratorBytes =
+        bytesAllocatedBy([&] { auto generator = yieldsWideLvalue(wide); });
+    auto const wideConstLvalueGeneratorBytes =
+        bytesAllocatedBy([&] { auto generator = yieldsWideConstLvalue(wide); });
+    CHECK(wideLvalueGeneratorBytes < wideConstLvalueGeneratorBytes);
+    CHECK(wideLvalueGeneratorBytes <= generatorBytes);
 
 #if defined(__x86_64__) && defined(__GLIBCXX__)
     // 具体数字只在这个 ABI 上钉住：防止帧在不知不觉中变大。
@@ -355,6 +420,91 @@ void spawnIsTwoAllocationsBeyondTheFrame() {
     });
 }
 
+// 超对齐的 awaiter 在堆上手工对齐：先要一整块，再在块里构造。reset() 归还那一块；构造
+// 抛出时那一块也必须归还，槽保持为空。异常类型是空的结构体：std::runtime_error 自己会
+// 分配，干扰计数。
+#if CO2_HAS_EXCEPTIONS
+struct ConstructionFailed {};
+#endif
+
+struct alignas(64) OverAlignedThrowsOnMove {
+    explicit OverAlignedThrowsOnMove(bool const armed_) noexcept : armed{armed_} {}
+    OverAlignedThrowsOnMove(OverAlignedThrowsOnMove&& other) : armed{other.armed} {
+#if CO2_HAS_EXCEPTIONS
+        if (armed) throw ConstructionFailed{};
+#endif
+    }
+
+    bool armed;
+};
+
+void anOverAlignedAwaiterAlwaysReturnsItsBlock() {
+    static_assert(not co2::detail::AwaitSlot<>::isInline<OverAlignedThrowsOnMove>(),
+                  "over-aligned awaiters never stay inline");
+    co2::detail::AwaitSlot<> slot;
+    auto const allocationsBefore = allocationsSoFar();
+    auto const deallocationsBefore = deallocationsSoFar();
+
+    // 构造成功：那一块留在槽里，reset() 归还。
+    slot.emplace<OverAlignedThrowsOnMove>(OverAlignedThrowsOnMove{false});
+    CHECK(slot.hasValue());
+    CHECK(allocationsSoFar() - allocationsBefore == 1);
+    CHECK(deallocationsSoFar() - deallocationsBefore == 0);
+    slot.reset();
+    CHECK(deallocationsSoFar() - deallocationsBefore == 1);
+
+#if CO2_HAS_EXCEPTIONS
+    // 构造抛出：那一块当场归还，槽保持为空。
+    auto thrown = false;
+    try {
+        slot.emplace<OverAlignedThrowsOnMove>(OverAlignedThrowsOnMove{true});
+    } catch (ConstructionFailed const&) {
+        thrown = true;
+    }
+    CHECK(thrown);
+    CHECK(not slot.hasValue());
+    CHECK(allocationsSoFar() - allocationsBefore == 2);
+    CHECK(deallocationsSoFar() - deallocationsBefore == 2);
+#endif
+}
+
+#if CO2_CPLUSPLUS >= 201703L
+struct ImmovableAllocPayload {
+    int value;
+    bool frameAliveAtResume;
+    explicit ImmovableAllocPayload(int const v, bool const alive) noexcept
+        : value{v}, frameAliveAtResume{alive} {}
+    ImmovableAllocPayload(ImmovableAllocPayload const&) = delete;
+    ImmovableAllocPayload(ImmovableAllocPayload&&) = delete;
+    ImmovableAllocPayload& operator=(ImmovableAllocPayload const&) = delete;
+    ImmovableAllocPayload& operator=(ImmovableAllocPayload&&) = delete;
+};
+
+struct ImmovableAllocProbeAwaiter {
+    long deallocationsAtSuspend{};
+
+    bool await_ready() const noexcept { return false; }
+
+    bool await_suspend(co2::coroutine_handle<>) noexcept {
+        deallocationsAtSuspend = deallocationsSoFar();
+        return false;
+    }
+
+    ImmovableAllocPayload await_resume() const noexcept {
+        return ImmovableAllocPayload{42, deallocationsSoFar() == deallocationsAtSuspend};
+    }
+};
+
+void syncWaitOfImmovableResultKeepsFrameAliveDuringResumeWithOneAllocation() {
+    auto const deallocationsBefore = deallocationsSoFar();
+    CHECK_ALLOCATIONS(1, {
+        auto const got = co2::syncWait(ImmovableAllocProbeAwaiter{});
+        CHECK(got.has_value() && got->value == 42 && got->frameAliveAtResume);
+    });
+    CHECK(deallocationsSoFar() - deallocationsBefore == 1);
+}
+#endif
+
 } // namespace
 
 // 计数的全局 operator new/delete。
@@ -370,11 +520,22 @@ void* operator new(std::size_t const size) {
     allocations.fetch_add(1, std::memory_order_relaxed);
     allocatedBytes.fetch_add(static_cast<long>(size), std::memory_order_relaxed);
     if (auto* const pointer = std::malloc(size == 0U ? 1U : size)) return pointer;
+#if CO2_HAS_EXCEPTIONS
     throw std::bad_alloc{};
+#else
+    std::abort();
+#endif
 }
 
-void operator delete(void* const pointer) noexcept { std::free(pointer); }
-void operator delete(void* const pointer, std::size_t) noexcept { std::free(pointer); }
+void operator delete(void* const pointer) noexcept {
+    if (pointer != nullptr) deallocations.fetch_add(1, std::memory_order_relaxed);
+    std::free(pointer);
+}
+
+void operator delete(void* const pointer, std::size_t) noexcept {
+    if (pointer != nullptr) deallocations.fetch_add(1, std::memory_order_relaxed);
+    std::free(pointer);
+}
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -392,7 +553,9 @@ int main() {
         }
     }
     generatorIterationDoesNotAllocate();
+    elementsOfRvalueGeneratorAdoptsDirectlyWithoutWrapperFrame();
     taskCreationIsExactlyOneAllocationPerFrame();
+    syncWaitOfAsResultTaskAddsNoFrame();
     manualExecutorHopsDoNotAllocateInSteadyState();
     threadPoolHopsDoNotAllocateInSteadyState();
     stopTokenOperationsAllocateOnlyTheState();
@@ -403,7 +566,11 @@ int main() {
     oversizedCallbackAwaiterFallsBackToOneHeapAllocation();
     callbackAwaiterKeepsAThreePointerClosureInline();
     framesCarryNoUnusedFixedOverhead();
+    anOverAlignedAwaiterAlwaysReturnsItsBlock();
     spawnIsTwoAllocationsBeyondTheFrame();
+#if CO2_CPLUSPLUS >= 201703L
+    syncWaitOfImmovableResultKeepsFrameAliveDuringResumeWithOneAllocation();
+#endif
     return 0;
 }
 

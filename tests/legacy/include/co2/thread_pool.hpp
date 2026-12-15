@@ -13,6 +13,16 @@
 #include "co2/detail/ring_queue.hpp"
 #include "co2/scheduler.hpp"
 
+// 测试钩子（codex2#8，codex3#4）：线程池停止期间，停车的工作线程在 parkMutex 内**做出
+// 决定**的那一刻调用，实参 exits 为 true 表示它决定退出，false 表示它决定继续停车（在
+// 条件变量上睡下，直到被新工作叫醒或其余线程都停下）。只看到 stopping、还没有决定时
+// 不调用：那时它可能还会回去搜索一遍队列，测试据此放行就分不清新旧实现。
+// 默认展开为空语句、不求值实参，生成代码与没有钩子时相同；只有测试在包含本头文件之前
+// 定义它。不是公开接口。
+#ifndef CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(exits) static_cast<void>(0)
+#endif
+
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -58,7 +68,8 @@
 //   用例扫描提交时机来覆盖它）。
 //
 // 销毁：析构函数请求停止并 join；工作线程把已排队的工作全部跑完才退出（跑的过程中
-// 新排入的也算）。析构期间从外部线程再 schedule 是使用者的错误。
+// 新排入的也算）。只要还有工作线程在运行，其余线程就不退出：运行中的协程可能向本池
+// 提交新工作并阻塞等它。析构期间从外部线程再 schedule 是使用者的错误。
 
 namespace co2 {
 namespace detail {
@@ -205,16 +216,23 @@ struct ThreadPool final : Scheduler {
         for (auto index = 0U; index != threadCount; ++index)
             workers.push_back(
                 std::unique_ptr<Worker>{new Worker{*this, index, threadCount}});
-        try {
-            for (auto& worker : workers) {
-                auto* const target = worker.get();
-                target->thread = std::thread{[this, target] { workerMain(*target); }};
+        // 线程起到一半失败（std::thread 的构造抛出）：停下并回收已经起来的线程，异常
+        // 继续向外。用守卫而不是 try / catch：同一份代码在禁用异常的构建里也能编译。
+        struct StopOnFailure {
+            ThreadPool* pool;
+            ~StopOnFailure() {
+                if (pool == nullptr) return;
+                pool->requestStop();
+                pool->joinWorkers();
             }
-        } catch (...) {
-            requestStop();
-            joinWorkers();
-            throw;
+        } guard{this};
+        for (auto& worker : workers) {
+            auto* const target = worker.get();
+            target->thread = std::thread{[this, target] { workerMain(*target); }};
+            std::lock_guard<std::mutex> lock{parkMutex};
+            ++launched; // 起到一半失败时，没起来的线程不算在"都停车了"的人数里
         }
+        guard.pool = nullptr;
     }
 
     ~ThreadPool() override {
@@ -392,12 +410,19 @@ struct ThreadPool final : Scheduler {
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
             return true;
         }
-        if (stopping.load(std::memory_order_relaxed)) {
+        // 停止时只有"别的线程也都停车或已退出"才退出：还在运行的线程手里的协程可能
+        // 向本池提交新工作（甚至阻塞等它，例如工作线程上的 JoinHandle::join()），先走的
+        // 线程会让那份工作无人执行、析构永远等下去。析构反正要 join 那个运行中的线程，
+        // 让其余线程陪到它停车为止不会让析构更慢。最后一个停车的线程叫醒其余线程一起退出。
+        if (stopping.load(std::memory_order_relaxed) && everyoneElseSettled()) {
+            CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(true);
             counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
+            ++exited;
+            parkCv.notify_all();
             return false;
         }
         parkCv.wait(lock, [this] {
-            return pendingWakeups != 0U || stopping.load(std::memory_order_relaxed);
+            return pendingWakeups != 0U || stopEndsTheWait();
         });
         if (pendingWakeups != 0U) {
             // 叫醒本线程的一方已经替它在 searching 里记了一份。
@@ -407,6 +432,21 @@ struct ThreadPool final : Scheduler {
         worker.searchStart = 0U; // 睡过一觉：有新工作，从头快速扫描
         counters.idle.fetch_sub(1U, std::memory_order_seq_cst);
         return true;
+    }
+
+    // 条件变量谓词的一部分，parkMutex 内调用。正在停止且其余线程都已停车或退出时结束
+    // 等待（醒来后经 park() 开头的检查退出）；正在停止但还有线程在运行时继续停车——
+    // 那个线程手里的协程可能还会向本池提交工作。
+    bool stopEndsTheWait() noexcept {
+        if (not stopping.load(std::memory_order_relaxed)) return false;
+        if (everyoneElseSettled()) return true;
+        CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(false);
+        return false;
+    }
+
+    // parkMutex 内调用：除了调用者（已计入 idle）以外，每个线程不是停车就是已退出。
+    bool everyoneElseSettled() const noexcept {
+        return counters.idle.load(std::memory_order_relaxed) + exited == launched;
     }
 
     // 停车协议与"最后一个搜索者"用的复查：seq_cst 读取，与 push 的 seq_cst 存储配对。
@@ -484,6 +524,8 @@ struct ThreadPool final : Scheduler {
     std::mutex parkMutex;
     std::condition_variable parkCv;
     std::size_t pendingWakeups{}; // 已发出、尚未被领走的唤醒令牌；parkMutex 保护
+    std::size_t exited{};         // 停止时已退出的工作线程数；parkMutex 保护
+    std::size_t launched{};       // 已经起来的工作线程数；parkMutex 保护
     std::atomic<bool> stopping{false};
 };
 

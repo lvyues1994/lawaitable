@@ -344,10 +344,12 @@ template <class Make> EventLog runDetached(Make make, bool const finalReady) {
 }
 
 // ---------------------------------------------------------------------------
-// 场景 10：聚合类型的 promise。"能用参数副本构造 promise 就传入"在 C++20 起也包括圆括号
-// 聚合初始化：GCC 与 Clang 的原生协程都会拿第一个参数去初始化聚合 promise 的第一个成员，
-// co2 的 is_constructible 判断与它们一致。这也是库自己的 promise 类型不能是聚合的原因，
-// 见本文件末尾的静态断言。
+// 场景 10：聚合类型的 promise。C++20 起聚合可以用圆括号初始化（P0960），而
+// [dcl.fct.def.coroutine]/5.7 按构造函数重载决议选参数：
+//   - GCC 与 Clang 按直接初始化判断，拿第一个参数去初始化聚合 promise 的第一个成员（7）；
+//   - MSVC 严格做构造函数重载决议，聚合没有匹配的构造函数，退回默认初始化（-1）。
+// co2 按 is_constructible 判断，与 GCC / Clang 一致（固定核对 7），这也是库自己的 promise
+// 类型不能是聚合的原因（见本文件末尾的静态断言）；原生一侧接受 7 或 -1。
 
 template <class Lib> struct AggregateTask {
     struct promise_type {
@@ -375,6 +377,19 @@ template <class Make> EventLog runAggregate(Make make) {
     EventLog log;
     log.add("promise first member " + trace::intToString(make(7).promiseFirstMember));
     return log;
+}
+
+EventLog aggregateLog(int const member) {
+    EventLog log;
+    log.add("promise first member " + trace::intToString(member));
+    return log;
+}
+
+void compareAggregate(EventLog const& co2Log, EventLog const& stdLog) {
+    compare("aggregate promise is initialized from the parameters (co2)", co2Log,
+            aggregateLog(7));
+    if (stdLog.events == aggregateLog(-1).events) return;
+    compare("aggregate promise is initialized from the parameters", co2Log, stdLog);
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +526,491 @@ template <class Task, class Make> EventLog runStartThrows(Make make, bool const 
     return log;
 }
 
+// ---------------------------------------------------------------------------
+// 场景 13：协程按值返回，但 get_return_object() 返回 promise 内部成员的左值引用。
+// co2 在 initial_suspend 之前完成复制，协程体后续修改该成员不会改变返回值；
+// final_suspend 自销毁帧时也不会在帧释放后解引用成员。
+//
+// 原生协程在这里不一致。get_return_object() 的类型是引用、与协程的返回类型不同时，
+// 返回对象何时从它初始化，[dcl.fct.def.coroutine]/7 的措辞没有说清（CWG 2563，尚未
+// 决议）：
+//   - GCC 13 / 14、Clang 18：调用 get_return_object() 时当场转换；
+//   - GCC 15 / 16、MSVC：按 CWG 2563 的提议决议，协程第一次回到调用方时才 return gro，
+//     这时协程体已经跑过，读到的是它改过之后的成员；若 final_suspend 自销毁了协程帧，
+//     return gro 解引用的就是已释放内存（MSVC Debug 堆填成 0xDDDDDDDD = -572662307）。
+// co2 当场转换（含自销毁帧），这一点固定核对；原生一侧先在保留帧上量出是哪一种，延迟转换
+// 下不再执行自销毁帧的悬空解引用，场景 14 里引用形式的原生代理也统一保留帧到返回后销毁。
+
+enum class ReferenceGro { eager, late };
+
+template <class Lib, bool RetainFrame> struct PromiseMemberTicket {
+    int number;
+    struct promise_type;
+};
+
+template <class Lib, bool RetainFrame>
+struct PromiseMemberTicket<Lib, RetainFrame>::promise_type {
+    PromiseMemberTicket ticket{1};
+    PromiseMemberTicket& get_return_object() noexcept { return ticket; }
+    typename Lib::SuspendNever initial_suspend() noexcept { return {}; }
+    typename std::conditional<RetainFrame, typename Lib::SuspendAlways,
+                              typename Lib::SuspendNever>::type
+    final_suspend() noexcept {
+        return {};
+    }
+    void return_value(int const next) noexcept { ticket.number = next; }
+    void unhandled_exception() noexcept {}
+};
+
+std::coroutine_handle<> lastStdRetainedTicketFrame{};
+
+struct TrackedStdTicket {
+    int number;
+    struct promise_type;
+};
+
+struct TrackedStdTicket::promise_type {
+    TrackedStdTicket ticket{1};
+    TrackedStdTicket& get_return_object() noexcept {
+        lastStdRetainedTicketFrame = std::coroutine_handle<promise_type>::from_promise(*this);
+        return ticket;
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_value(int const next) noexcept { ticket.number = next; }
+    void unhandled_exception() noexcept {}
+};
+
+auto co2RetainedTicket(co2::coroutine_handle<>& cleanup)
+    CO2_BEG((PromiseMemberTicket<Co2Lib, true>), (cleanup)) {
+    cleanup = _co2_context.handle();
+    CO2_RETURN(9);
+}
+CO2_END
+
+auto co2SelfDestroyingTicket() CO2_BEG((PromiseMemberTicket<Co2Lib, false>), ()) {
+    CO2_RETURN(9);
+}
+CO2_END
+
+TrackedStdTicket stdRetainedTicket() { co_return 9; }
+
+PromiseMemberTicket<StdLib, false> stdSelfDestroyingTicket() { co_return 9; }
+
+EventLog runCo2MemberTicket() {
+    EventLog log;
+    co2::coroutine_handle<> cleanup;
+    auto const retained = co2RetainedTicket(cleanup);
+    log.add("retained " + trace::intToString(retained.number));
+    cleanup.destroy();
+    auto const destroyed = co2SelfDestroyingTicket();
+    log.add("self-destroying " + trace::intToString(destroyed.number));
+    return log;
+}
+
+EventLog memberTicketLog(int const number) {
+    EventLog log;
+    log.add("retained " + trace::intToString(number));
+    log.add("self-destroying " + trace::intToString(number));
+    return log;
+}
+
+// 协程体把成员从 1 改成 9：当场复制得到 1，延迟到返回时才复制得到 9。返回原生一侧的做法。
+ReferenceGro compareMemberTicket(EventLog const& co2Log) {
+    compare("value return initialized from promise member reference before body runs "
+            "(co2 against the eager copy)",
+            co2Log, memberTicketLog(1));
+
+    auto const retained = stdRetainedTicket();
+    lastStdRetainedTicketFrame.destroy();
+    if (retained.number == 9) return ReferenceGro::late;
+
+    EventLog stdLog;
+    stdLog.add("retained " + trace::intToString(retained.number));
+    auto const destroyed = stdSelfDestroyingTicket();
+    stdLog.add("self-destroying " + trace::intToString(destroyed.number));
+    compare("value return initialized from promise member reference before body runs",
+            co2Log, stdLog);
+    return ReferenceGro::eager;
+}
+
+// ---------------------------------------------------------------------------
+// 场景 14：协程声明返回引用 Box&，get_return_object() 返回代理（promise 成员左值引用、
+// 纯右值代理、右值引用代理）。co2 里代理到 Box& 的转换发生在 initial_suspend 之前。
+// 引用形式的两种代理在原生协程里转换时机不一致（见场景 13），由 checkReferenceProxies
+// 单独核对，不进差分序列。
+
+struct RefBox {
+    int id;
+};
+
+struct RefProxy {
+    RefBox* target;
+    operator RefBox&() const noexcept { return *target; }
+};
+
+RefBox boxOne{1};
+RefBox boxTwo{2};
+co2::coroutine_handle<> lastCo2ProxyRefFrame{};
+std::coroutine_handle<> lastStdProxyRefFrame{};
+std::coroutine_handle<> lastStdRvalueProxyRefFrame{};
+std::coroutine_handle<> lastStdDualProxyFrame{};
+
+struct Co2ProxyRefPromise {
+    RefProxy proxy{&boxOne};
+    RefProxy& get_return_object() noexcept {
+        lastCo2ProxyRefFrame = co2::coroutine_handle<Co2ProxyRefPromise>::from_promise(*this);
+        return proxy;
+    }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept { proxy.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct StdProxyRefPromise {
+    RefProxy proxy{&boxOne};
+    RefProxy& get_return_object() noexcept {
+        lastStdProxyRefFrame = std::coroutine_handle<StdProxyRefPromise>::from_promise(*this);
+        return proxy;
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept { proxy.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct Co2PrvalueProxyRefTag {};
+struct Co2RvalueProxyRefTag {};
+
+struct Co2PrvalueProxyRefPromise {
+    RefProxy get_return_object() noexcept { return RefProxy{&boxOne}; }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct StdPrvalueProxyRefPromise {
+    RefProxy get_return_object() noexcept { return RefProxy{&boxOne}; }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct Co2RvalueProxyRefPromise {
+    RefProxy stored{&boxOne};
+    RefProxy&& get_return_object() noexcept { return std::move(stored); }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept { stored.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+struct StdRvalueProxyRefPromise {
+    RefProxy stored{&boxOne};
+    RefProxy&& get_return_object() noexcept {
+        lastStdRvalueProxyRefFrame =
+            std::coroutine_handle<StdRvalueProxyRefPromise>::from_promise(*this);
+        return std::move(stored);
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept { stored.target = &boxTwo; }
+    void unhandled_exception() noexcept {}
+};
+
+// ---------------------------------------------------------------------------
+// 场景 15：异型返回代理 Source → 不可移动的最终返回对象 ImmovableFromSource（转换发生在
+// initial_suspend 之后、零次移动；initial_suspend 抛出时不构造最终对象）。
+
+int heterogenousObservedState = 1;
+int heterogenousConstructed = 0;
+
+template <class Lib, bool ThrowOnInitial> struct HeterogeneousImmovable {
+    int observed;
+
+    struct Source {};
+
+    HeterogeneousImmovable(Source) noexcept : observed{heterogenousObservedState} {
+        ++heterogenousConstructed;
+    }
+    HeterogeneousImmovable(HeterogeneousImmovable const&) = delete;
+    HeterogeneousImmovable(HeterogeneousImmovable&&) = delete;
+
+    struct ThrowingInitial {
+        bool await_ready() const {
+            if (ThrowOnInitial) throw std::runtime_error{"initial"};
+            return true;
+        }
+        void await_suspend(typename Lib::template Handle<>) const noexcept {}
+        void await_resume() const noexcept {}
+    };
+
+    struct promise_type {
+        Source get_return_object() noexcept { return {}; }
+        ThrowingInitial initial_suspend() noexcept { return {}; }
+        typename Lib::SuspendNever final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept {}
+    };
+};
+
+struct DualProxy {
+    RefBox* explicitBox;
+    RefBox* implicitBox;
+    explicit operator RefBox const&() & noexcept { return *explicitBox; }
+    operator RefBox const&() const& noexcept { return *implicitBox; }
+};
+
+struct Co2DualProxyPromise {
+    DualProxy proxy{&boxOne, &boxTwo};
+    DualProxy& get_return_object() noexcept { return proxy; }
+    co2::suspend_never initial_suspend() noexcept { return {}; }
+    co2::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+struct StdDualProxyPromise {
+    DualProxy proxy{&boxOne, &boxTwo};
+    DualProxy& get_return_object() noexcept {
+        lastStdDualProxyFrame =
+            std::coroutine_handle<StdDualProxyPromise>::from_promise(*this);
+        return proxy;
+    }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_always final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept {}
+};
+
+} // namespace
+
+namespace co2 {
+template <> struct coroutine_traits<RefBox&> {
+    using promise_type = Co2ProxyRefPromise;
+};
+template <> struct coroutine_traits<RefBox const&> {
+    using promise_type = Co2DualProxyPromise;
+};
+} // namespace co2
+
+template <> struct std::coroutine_traits<RefBox&> {
+    using promise_type = StdProxyRefPromise;
+};
+template <> struct std::coroutine_traits<RefBox const&> {
+    using promise_type = StdDualProxyPromise;
+};
+template <> struct std::coroutine_traits<RefBox&, Co2PrvalueProxyRefTag> {
+    using promise_type = StdPrvalueProxyRefPromise;
+};
+template <> struct std::coroutine_traits<RefBox&, Co2RvalueProxyRefTag> {
+    using promise_type = StdRvalueProxyRefPromise;
+};
+
+namespace {
+
+auto co2ProxyRefCoro() CO2_BEG(RefBox&, ()) { CO2_RETURN(); }
+CO2_END
+
+auto co2DualProxyRefCoro() CO2_BEG(RefBox const&, ()) { CO2_RETURN(); }
+CO2_END
+
+RefBox& stdProxyRefCoro() { co_return; }
+
+RefBox const& stdDualProxyRefCoro() { co_return; }
+
+RefBox& stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag) { co_return; }
+RefBox& stdRvalueProxyRefCoro(Co2RvalueProxyRefTag) { co_return; }
+
+auto co2HeterogeneousOk()
+    CO2_BEG((HeterogeneousImmovable<Co2Lib, false>), ()) {
+    heterogenousObservedState = 9;
+    CO2_RETURN();
+}
+CO2_END
+
+HeterogeneousImmovable<StdLib, false> stdHeterogeneousOk() {
+    heterogenousObservedState = 9;
+    co_return;
+}
+
+auto co2HeterogeneousThrows()
+    CO2_BEG((HeterogeneousImmovable<Co2Lib, true>), ()) {
+    CO2_RETURN();
+}
+CO2_END
+
+HeterogeneousImmovable<StdLib, true> stdHeterogeneousThrows() { co_return; }
+
+// 协程体（return_void）把代理从 boxOne 改指 boxTwo：当场转换得到 boxOne，延迟到返回时
+// 才转换得到 boxTwo。co2 必须是 boxOne；原生一侧与场景 13 量出的做法一致。
+void checkReferenceProxies(ReferenceGro const native) {
+    RefBox& fromCo2 = co2ProxyRefCoro();
+    lastCo2ProxyRefFrame.destroy();
+    RefBox& fromStdLvalue = stdProxyRefCoro();
+    lastStdProxyRefFrame.destroy();
+    RefBox& fromStdRvalue = stdRvalueProxyRefCoro(Co2RvalueProxyRefTag{});
+    lastStdRvalueProxyRefFrame.destroy();
+
+    RefBox const& expectedStd = native == ReferenceGro::late ? boxTwo : boxOne;
+    if (&fromCo2 == &boxOne && &fromStdLvalue == &expectedStd &&
+        &fromStdRvalue == &expectedStd)
+        return;
+    std::cerr << "differential mismatch in scenario reference proxy return\n"
+              << "  co2 lvalue proxy: box " << fromCo2.id << " (expected 1)\n"
+              << "  std lvalue proxy: box " << fromStdLvalue.id << " (expected "
+              << expectedStd.id << ")\n"
+              << "  std rvalue proxy: box " << fromStdRvalue.id << " (expected "
+              << expectedStd.id << ")\n";
+    std::exit(EXIT_FAILURE);
+}
+
+EventLog runCo2ProxyAndHeterogeneous() {
+    EventLog log;
+    RefBox const& dual = co2DualProxyRefCoro();
+    log.add("dual-proxy " + trace::intToString(dual.id));
+
+    heterogenousObservedState = 1;
+    heterogenousConstructed = 0;
+    auto const ok = co2HeterogeneousOk();
+    log.add("hetero-observed " + trace::intToString(ok.observed) + " constructed " +
+            trace::intToString(heterogenousConstructed));
+
+    heterogenousConstructed = 0;
+    try {
+        co2HeterogeneousThrows();
+    } catch (std::runtime_error const&) {
+        log.add("hetero-threw constructed " +
+                trace::intToString(heterogenousConstructed));
+    }
+    return log;
+}
+
+EventLog runStdProxyAndHeterogeneous() {
+    EventLog log;
+    RefBox const& dual = stdDualProxyRefCoro();
+    lastStdDualProxyFrame.destroy();
+    log.add("dual-proxy " + trace::intToString(dual.id));
+
+    // 纯右值代理不引用 promise，何时转换都得到 boxOne。
+    RefBox& fromPrvalue = stdPrvalueProxyRefCoro(Co2PrvalueProxyRefTag{});
+    if (&fromPrvalue != &boxOne) {
+        std::cerr << "std prvalue proxy return: box " << fromPrvalue.id
+                  << " (expected 1)\n";
+        std::exit(EXIT_FAILURE);
+    }
+
+    heterogenousObservedState = 1;
+    heterogenousConstructed = 0;
+    auto const ok = stdHeterogeneousOk();
+    log.add("hetero-observed " + trace::intToString(ok.observed) + " constructed " +
+            trace::intToString(heterogenousConstructed));
+
+    heterogenousConstructed = 0;
+    try {
+        stdHeterogeneousThrows();
+    } catch (std::runtime_error const&) {
+        log.add("hetero-threw constructed " +
+                trace::intToString(heterogenousConstructed));
+    }
+    return log;
+}
+
+// ---------------------------------------------------------------------------
+// 场景 16：转发引用参数在协程体内的 decltype(x) / decltype((x)) 与返回 const 句柄的
+// await_suspend（[expr.await]/5.1）。
+//
+// 这里单独用默认构造的 promise，而不走 trace::PromiseBase(EventLog&, bool, Rest&...)：
+// [dcl.fct.def.coroutine]/5.7 规定传给 promise 构造函数的实参一律是左值（co2 与 Clang 遵此
+// 匹配 Rest&...），但 GCC 13/14 在参数声明为 T&& 时会把该参数按右值参与重载决议，落回默认
+// 构造。
+
+template <class Lib> struct ForwardingTask {
+    struct promise_type {
+        using Handle = typename Lib::template Handle<promise_type>;
+        int result{-1};
+        ForwardingTask get_return_object() noexcept {
+            return ForwardingTask{Handle::from_promise(*this)};
+        }
+        typename Lib::SuspendNever initial_suspend() noexcept { return {}; }
+        typename Lib::SuspendAlways final_suspend() noexcept { return {}; }
+        void return_value(int const v) noexcept { result = v; }
+        void unhandled_exception() noexcept {}
+    };
+
+    typename Lib::template Handle<promise_type> handle;
+    explicit ForwardingTask(typename Lib::template Handle<promise_type> h) noexcept
+        : handle{h} {}
+    ForwardingTask(ForwardingTask&& other) noexcept : handle{other.handle} {
+        other.handle = nullptr;
+    }
+    ForwardingTask(ForwardingTask const&) = delete;
+    ForwardingTask& operator=(ForwardingTask const&) = delete;
+    ForwardingTask& operator=(ForwardingTask&&) = delete;
+    ~ForwardingTask() {
+        if (handle) handle.destroy();
+    }
+};
+
+template <class Lib> struct ConstHandleResumeSelf {
+    EventLog* log;
+    bool await_ready() const noexcept { return false; }
+    typename Lib::template Handle<> const
+    await_suspend(typename Lib::template Handle<> const h) const noexcept {
+        log->add("const handle await_suspend");
+        return h;
+    }
+    void await_resume() const noexcept { log->add("const handle await_resume"); }
+};
+
+void recordValueCategory(EventLog& log, Tracked&) { log.add("observed as lvalue"); }
+void recordValueCategory(EventLog& log, Tracked&&) { log.add("observed as rvalue"); }
+
+template <class T>
+auto co2ForwardingAndConstHandle(EventLog& log, T&& item)
+    CO2_BEG(ForwardingTask<Co2Lib>, (log, item)) {
+    static_assert(std::is_same<decltype(item), T&&>::value,
+                  "decltype(item) must match the parameter reference type");
+    static_assert(
+        std::is_same<decltype((item)), typename std::remove_reference<T>::type&>::value,
+        "parenthesized id-expression must remain an lvalue");
+    recordValueCategory(log, item);
+    CO2_AWAIT((ConstHandleResumeSelf<Co2Lib>{&log}));
+    recordValueCategory(log, std::forward<decltype(item)>(item));
+    CO2_RETURN(16);
+}
+CO2_END
+
+template <class T>
+ForwardingTask<StdLib> stdForwardingAndConstHandle(EventLog& log, T&& item) {
+    static_assert(std::is_same<decltype(item), T&&>::value,
+                  "decltype(item) must match the parameter reference type");
+    static_assert(
+        std::is_same<decltype((item)), typename std::remove_reference<T>::type&>::value,
+        "parenthesized id-expression must remain an lvalue");
+    recordValueCategory(log, item);
+    co_await ConstHandleResumeSelf<StdLib>{&log};
+    recordValueCategory(log, std::forward<decltype(item)>(item));
+    co_return 16;
+}
+
+template <class Make> EventLog runForwardingAndConstHandle(Make make) {
+    EventLog log;
+    {
+        auto rvalTask = make(log, Tracked{log, "rval"});
+        log.add("rval result " + trace::intToString(rvalTask.handle.promise().result));
+    }
+    {
+        Tracked lval{log, "lval"};
+        auto lvalTask = make(log, lval);
+        log.add("lval result " + trace::intToString(lvalTask.handle.promise().result));
+    }
+    return log;
+}
+
 } // namespace
 
 int main() {
@@ -545,13 +1045,23 @@ int main() {
             runDetached(co2Detached, true), runDetached(stdDetached, true));
     compare("final_suspend does not suspend (await_suspend -> false)",
             runDetached(co2Detached, false), runDetached(stdDetached, false));
-    compare("aggregate promise is initialized from the parameters",
-            runAggregate(co2Aggregate), runAggregate(stdAggregate));
+    compareAggregate(runAggregate(co2Aggregate), runAggregate(stdAggregate));
     compare("member function coroutine", runMember<Co2Widget>(),
             runMember<StdWidget>());
     compare("co_await lvalue uses the object in place",
             runAwaitsLvalue<Co2Lib, C::VoidTask>(co2AwaitsLvalue),
             runAwaitsLvalue<StdLib, S::VoidTask>(stdAwaitsLvalue));
+    auto const nativeReferenceGro = compareMemberTicket(runCo2MemberTicket());
+    checkReferenceProxies(nativeReferenceGro);
+    compare("proxy reference return and heterogeneous immovable return",
+            runCo2ProxyAndHeterogeneous(), runStdProxyAndHeterogeneous());
+    compare("forwarding parameter decltype and const coroutine_handle await_suspend",
+            runForwardingAndConstHandle([](EventLog& log, auto&& x) {
+                return co2ForwardingAndConstHandle(log, std::forward<decltype(x)>(x));
+            }),
+            runForwardingAndConstHandle([](EventLog& log, auto&& x) {
+                return stdForwardingAndConstHandle(log, std::forward<decltype(x)>(x));
+            }));
 }
 
 // 库自己的 promise 类型不能被协程的参数构造。它们若是聚合类型，C++20 起第一个参数只要能

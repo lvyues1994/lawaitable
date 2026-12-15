@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -43,9 +45,16 @@ struct ExpectedError : std::runtime_error {
     ExpectedError() : std::runtime_error{"expected"} {}
 };
 
-struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error{"cancelled"} {}
-};
+// 续体的异常出口只在有异常的构建里存在；值、错误码、已停止三个出口两种构建都有。
+template <class C, class = void> struct HasSetException : std::false_type {};
+template <class C>
+struct HasSetException<C, decltype(static_cast<void>(std::declval<C&>().setException(
+                              std::declval<std::exception_ptr>())))>
+    : std::true_type {};
+
+static_assert(HasSetException<co2::Continuation<int>>::value ==
+                  (CO2_HAS_EXCEPTIONS != 0),
+              "Continuation::setException exists exactly when the build has exceptions");
 
 // 模拟的回调式 API：把 handler 存起来，由测试代码在任意线程上触发；支持 cancel。
 struct FakeApi {
@@ -159,9 +168,9 @@ auto uniqueResult()
 CO2_END
 
 void resultsAreConstructedInPlaceAndMovedOut() {
-    auto const pair = co2::syncWait(pairResult());
+    auto const pair = *co2::syncWait(pairResult());
     CHECK(pair.first == 3 && pair.second == "three");
-    auto unique = co2::syncWait(uniqueResult());
+    auto unique = *co2::syncWait(uniqueResult());
     CHECK(unique != nullptr && *unique == 9);
 }
 
@@ -231,6 +240,7 @@ void completionRacingWithSuspensionIsResolvedEitherWay() {
 // ---------------------------------------------------------------------------
 // 异常两条通道
 
+#if CO2_HAS_EXCEPTIONS
 auto initiateThrows() CO2_BEG(co2::Task<int>, (), int got{};) {
     CO2_AWAIT_AS_SET(
         got, co2::CallbackAwaitable<int>,
@@ -311,6 +321,58 @@ void throwingResultConstructorCompletesTheAwaitWithTheException() {
     CHECK(thrown);
 }
 
+// T 构造好之后，同一完整表达式里的临时对象析构抛出（codex5 扫描）：T 的构造函数只接受
+// Ticket const&，续体收到的是 Source，转换出的 Ticket 在 T 构造好之后析构并抛出。T 要被
+// 销毁，异常照常交付——之前异常写进与值共用的存储，覆盖了活着的 T。
+int liveFromTicket = 0;
+bool ticketThrows = false;
+
+struct TicketSource {};
+
+struct Ticket {
+    Ticket(TicketSource) noexcept {} // 有意隐式
+    Ticket(Ticket const&) noexcept = default;
+    Ticket& operator=(Ticket const&) = delete;
+    ~Ticket() noexcept(false) {
+        if (ticketThrows) {
+            ticketThrows = false;
+            throw ExpectedError{};
+        }
+    }
+};
+
+struct FromTicket {
+    FromTicket(Ticket const&) noexcept { ++liveFromTicket; } // 有意隐式
+    FromTicket(FromTicket&&) noexcept { ++liveFromTicket; }
+    FromTicket& operator=(FromTicket const&) = delete;
+    ~FromTicket() { --liveFromTicket; }
+};
+
+auto resultFromATicket()
+    CO2_BEG(co2::Task<int>, (), co2::detail::ResultStorage<FromTicket> got;) {
+    CO2_AWAIT_AS_SET(got, co2::CallbackAwaitable<FromTicket>,
+                     co2::fromCallback<FromTicket>(
+                         [](co2::Continuation<FromTicket> done) {
+                             ticketThrows = true;
+                             done(TicketSource{});
+                         }));
+    CO2_RETURN(0);
+}
+CO2_END
+
+void aThrowingConversionTemporaryDestroysTheConstructedResult() {
+    liveFromTicket = 0;
+    bool thrown = false;
+    try {
+        static_cast<void>(co2::syncWait(resultFromATicket()));
+    } catch (ExpectedError const&) {
+        thrown = true;
+    }
+    CHECK(thrown);
+    CHECK(liveFromTicket == 0);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 结果的生命周期：awaiter 里的 T 没有自己的 engaged 标志，"有没有对象"记在原子状态字
 // 的 HasValue 位上。这里核对每条路径上构造与析构都恰好配对。
@@ -318,7 +380,9 @@ void throwingResultConstructorCompletesTheAwaitWithTheException() {
 struct Tracked {
     static std::atomic<int> live;
     static std::atomic<int> constructed;
+#if CO2_HAS_EXCEPTIONS
     static bool throwOnMove; // 只在单线程用例里改动
+#endif
 
     explicit Tracked(int const payload_) : payload{payload_} {
         ++live;
@@ -326,7 +390,9 @@ struct Tracked {
     }
 
     Tracked(Tracked&& other) : payload{other.payload} {
+#if CO2_HAS_EXCEPTIONS
         if (throwOnMove) throw ExpectedError{};
+#endif
         ++live;
         ++constructed;
     }
@@ -342,7 +408,9 @@ struct Tracked {
 
 std::atomic<int> Tracked::live{0};
 std::atomic<int> Tracked::constructed{0};
+#if CO2_HAS_EXCEPTIONS
 bool Tracked::throwOnMove = false;
+#endif
 
 auto trackedSynchronously(int v)
     CO2_BEG(co2::Task<int>, (v), co2::detail::ResultStorage<Tracked> got;) {
@@ -382,6 +450,7 @@ void resultIsConstructedOnceAndDestroyedOnce() {
     }
 }
 
+#if CO2_HAS_EXCEPTIONS
 // await_resume 移出结果时移动构造抛出：异常进入协程体，留在 awaiter 里的那一份由
 // awaiter 的析构函数清理，不重复析构。
 struct ThrowOnMoveScope {
@@ -414,6 +483,7 @@ auto voidCompletesWithException() CO2_BEG(co2::Task<>, ()) {
     CO2_RETURN();
 }
 CO2_END
+#endif
 
 auto voidCompletesFromAnotherThread(std::vector<std::thread>& threads, int& hits)
     CO2_BEG(co2::Task<>, (threads, hits)) {
@@ -427,6 +497,7 @@ auto voidCompletesFromAnotherThread(std::vector<std::thread>& threads, int& hits
 CO2_END
 
 void voidResultsTakeBothChannels() {
+#if CO2_HAS_EXCEPTIONS
     bool thrown = false;
     try {
         co2::syncWait(voidCompletesWithException());
@@ -434,6 +505,7 @@ void voidResultsTakeBothChannels() {
         thrown = true;
     }
     CHECK(thrown);
+#endif
 
     int hits = 0;
     for (int round = 0; round < 200; ++round) {
@@ -461,7 +533,7 @@ auto cancellable(FakeApi& api, co2::ThreadPool& pool)
             api.asyncGetWithCancel([done, guard](bool cancelled, int value) mutable {
                 guard.reset();
                 if (cancelled)
-                    done.setException(std::make_exception_ptr(Cancelled{}));
+                    done.setStopped();
                 else
                     done(value);
             });
@@ -477,15 +549,9 @@ void stopRequestReachesTheApiThroughTheInitiateToken() {
     while (not api.hasPending())
         std::this_thread::yield();
     CHECK(not handle.isReady());
-    CHECK(
-        handle.requestStop()); // → stop_callback → api.cancel() → 续体以 Cancelled 完成
-    bool thrown = false;
-    try {
-        handle.join();
-    } catch (Cancelled const&) {
-        thrown = true;
-    }
-    CHECK(thrown);
+    // → stop_callback → api.cancel() → API 以"已取消"回调 → 续体 setStopped()
+    CHECK(handle.requestStop());
+    CHECK(not handle.join().has_value());
 }
 
 void normalCompletionWinsWhenNoStopIsRequested() {
@@ -613,20 +679,57 @@ void continuationCanBeStoredAndInvokedLater() {
     CHECK(co2::detail::TaskAccess::takeResult(task) == 42);
 }
 
+// 接收 stop_token 的 initiate 返回非 void 值时照常忽略返回值；超对齐的闭包落到堆上时
+// 必须保持其对齐要求。
+struct alignas(64) OverAlignedInitiate {
+    int value;
+    int operator()(co2::Continuation<int> done, co2::stop_token) const {
+        auto const address = reinterpret_cast<std::uintptr_t>(this);
+        CHECK(address % 64U == 0U);
+        done(value);
+        return value;
+    }
+};
+
+auto viaNonVoidAndOverAlignedInitiate()
+    CO2_BEG(co2::Task<int>, (), int first{}; int second{};) {
+    CO2_AWAIT_AS_SET(
+        first, co2::CallbackAwaitable<int>,
+        co2::fromCallback<int>([](co2::Continuation<int> done, co2::stop_token) {
+            done(20);
+            return 999;
+        }));
+    CO2_AWAIT_AS_SET(second, co2::CallbackAwaitable<int>,
+                     co2::fromCallback<int>(OverAlignedInitiate{22}));
+    CO2_RETURN(first + second);
+}
+CO2_END
+
+void initiateMayReturnNonVoidAndBeOverAligned() {
+    for (int round = 0; round < 16; ++round)
+        CHECK(co2::syncWait(viaNonVoidAndOverAlignedInitiate()) == 42);
+}
+
 } // namespace
 
 int main() {
     synchronousCompletionDoesNotSuspend();
+    initiateMayReturnNonVoidAndBeOverAligned();
     voidContinuationTakesNoArguments();
     resultsAreConstructedInPlaceAndMovedOut();
     asynchronousCompletionResumesOnTheCallbackThread();
     syncWaitWakesFromACallbackThread();
     completionRacingWithSuspensionIsResolvedEitherWay();
+#if CO2_HAS_EXCEPTIONS
     exceptionsFromInitiateAreDeliveredIntoTheCoroutine();
     setExceptionIsRethrownByAwaitResume();
     throwingResultConstructorCompletesTheAwaitWithTheException();
+    aThrowingConversionTemporaryDestroysTheConstructedResult();
+#endif
     resultIsConstructedOnceAndDestroyedOnce();
+#if CO2_HAS_EXCEPTIONS
     throwingMoveOutOfTheAwaiterIsCleanedUpExactlyOnce();
+#endif
     voidResultsTakeBothChannels();
     stopRequestReachesTheApiThroughTheInitiateToken();
     normalCompletionWinsWhenNoStopIsRequested();
