@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "awaitable/core/contract.hpp"
 #include "awaitable/core/dsl.hpp"
 #include "awaitable/exec/manual_executor.hpp"
 #include "awaitable/exec/thread_pool.hpp"
@@ -35,6 +36,7 @@ template <class T, class Executor> class awaitable {
     bool await_ready() const noexcept { return false; }
 
     template <class P> void await_suspend(co2::coroutine_handle<P> caller) noexcept {
+        CO2_CONTRACT_CHECK(valid());
         frame_->push_frame(&caller.promise());
     }
 

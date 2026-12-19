@@ -912,7 +912,7 @@ asio 版本是 `190a8d8`。
    - lambda 或嵌套函数里；
    - 协程体自己的 `switch` 里，这一条会编译报错（core D12，有 compile-fail 测试）。
 3. **`CO2_AWAIT` 的位置**只能是语句或赋值右侧，一行一个（core D3）。表达式里含 lambda 时，用 `CO2_AWAIT_AS(T, e)`。
-4. **临时对象。** awaitable 表达式里的临时对象活不过挂起点（core D10）。`use_awaitable` 的 awaiter 会 decay 复制所有参数，所以临时对象是安全的；需要传引用时显式用 `std::ref`。
+4. **临时对象。** awaitable 表达式里的临时对象活不过挂起点（core D10）。`use_awaitable` 的 awaiter 会 decay 复制所有参数，所以临时对象是安全的；需要传引用时显式用 `std::ref`。`async_generator` 中对左值执行 `CO2_YIELD(x)` 只借用 `x` 的地址而不复制，因此若 `x` 是临时容器的子对象（如 `make_vec()[0]`），必须写成 `CO2_YIELD(std::move(make_vec()[0]))` 使其移入生成器帧内存储。
 5. **lambda 协程**只能用无捕获 lambda。捕获的值改成参数，写进捕获列表。
 6. **成员函数协程**用 `CO2_BEG_MEMBER`，体内用 `self` 代替 `this`（core D13）。
 7. **宏参数上限**：捕获最多 8 个；局部列表和 `CO2_RETURN` 的表达式里，顶层逗号总数不超过 64（core D14）。
