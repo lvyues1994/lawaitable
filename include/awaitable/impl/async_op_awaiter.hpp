@@ -150,7 +150,12 @@ class async_op_awaiter<void(Ts...), RequiredExecutor, Initiation, Args...> {
         frame.after_suspend(&on_suspend<executor_type>, this);
     }
 
-    typename signature::result_type await_resume() { return signature::finish(*result_); }
+    typename signature::result_type await_resume() {
+        if (result_ == nullptr) {
+            std::rethrow_exception(static_cast<pending_exception*>(frame_)->take());
+        }
+        return signature::finish(*result_);
+    }
 
   private:
     // 帧的 resume() 返回之后执行：此时帧已挂起，可以把执行线程交给回调。
@@ -160,11 +165,21 @@ class async_op_awaiter<void(Ts...), RequiredExecutor, Initiation, Args...> {
         initiating_scope scope{self};
         awaitable_async_op_handler<Executor, void(Ts...)> handler{std::move(*frame->detach_thread()),
                                                                   &self->result_, self};
-        // 回调可能在别的线程恢复帧并销毁本 awaiter，所以先把 init 和参数移到本栈上，
-        // initiate 期间与之后都不再访问 self。
-        Initiation init(std::move(self->init_));
-        std::tuple<Args...> args(std::move(self->args_));
-        initiate(init, std::move(handler), args, std::index_sequence_for<Args...>{});
+        try {
+            // 回调可能在别的线程恢复帧并销毁本 awaiter，所以先把 init 和参数移到本栈上，
+            // initiate 期间与之后都不再访问 self。
+            Initiation init(std::move(self->init_));
+            std::tuple<Args...> args(std::move(self->args_));
+            initiate(init, std::move(handler), args, std::index_sequence_for<Args...>{});
+        } catch (...) {
+            if (handler.entry_point() == nullptr) throw;
+            // initiation 在接管 handler 之前抛出：经协程错误通道恢复，不丢失完成 token。
+            handler.get_cancellation_slot().clear();
+            frame->pending_exception_.store(std::current_exception());
+            self->frame_ = &frame->pending_exception_;
+            Executor ex = handler.get_executor();
+            ex.post(resume_thread_op<Executor>{awaitable_thread<Executor>{std::move(handler)}});
+        }
     }
 
     template <class Handler, std::size_t... I>

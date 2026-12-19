@@ -5,8 +5,11 @@
 #include <string>
 #include <vector>
 
+#include "awaitable/associated.hpp"
 #include "awaitable/awaitable.hpp"
+#include "awaitable/cancel/cancellation_signal.hpp"
 #include "awaitable/co_spawn.hpp"
+#include "awaitable/exec/strand.hpp"
 #include "awaitable/detached.hpp"
 #include "awaitable/use_future.hpp"
 #include "check.hpp"
@@ -329,6 +332,130 @@ void pendingExceptionHoldsOnlyRealExceptions() {
     }
 }
 
+// F-01 回归：协程完成后外部取消信号晚于执行上下文析构 emit（含跨线程并发竞争），不再触碰已销毁的 executor。
+void lateCancelEmitAfterExecutorDestroyedIsSafe() {
+    aw::cancellation_signal parent;
+    {
+        aw::manual_executor ctx;
+        bool done = false;
+        aw::co_spawn(ctx, value(1),
+                     aw::bind_cancellation_slot(parent.slot(), [&](std::exception_ptr e, int v) {
+                         AW_CHECK(!e && v == 1);
+                         done = true;
+                     }));
+        ctx.run();
+        AW_CHECK(done);
+    } // ctx 已析构
+    parent.emit(aw::cancellation_type::terminal);
+
+    // 跨线程并发 emit 与线程池销毁竞争（co_spawn 返回装好处理器后启动外部 emit 线程，Red #2 TOCTOU 回归）
+    for (int iter = 0; iter < 50; ++iter) {
+        aw::cancellation_signal sig;
+        std::atomic<bool> stop_emitting{false};
+        std::thread emitter;
+        {
+            aw::thread_pool pool{2U};
+            auto s = aw::make_strand(pool.get_executor());
+            std::promise<void> finished;
+            auto fut = finished.get_future();
+            auto coro = []() CO2_BEG((aw::awaitable<int, decltype(s)>), ()) {
+                CO2_RETURN(7);
+            }
+            CO2_END;
+            aw::co_spawn(s, coro(),
+                         aw::bind_cancellation_slot(sig.slot(), [&](std::exception_ptr, int) {
+                             finished.set_value();
+                         }));
+            emitter = std::thread([&] {
+                while (!stop_emitting.load(std::memory_order_relaxed)) {
+                    sig.emit(aw::cancellation_type::terminal);
+                }
+            });
+            fut.get();
+        } // pool 立即销毁，此时 emitter 仍在高频调用 sig.emit()！
+        stop_emitting.store(true, std::memory_order_relaxed);
+        emitter.join();
+    }
+}
+
+// F-21 回归：交付阶段移动返回值或移动 Handler 抛出时，不重复移动已掏空的 Handler，且帧干净出栈。
+struct throw_on_nth_move {
+    static int moves;
+    static int throw_at;
+    int v{9};
+    throw_on_nth_move() = default;
+    throw_on_nth_move(throw_on_nth_move const&) = default;
+    throw_on_nth_move(throw_on_nth_move&& o) : v{o.v} {
+        if (++moves == throw_at) throw std::runtime_error{"move failed"};
+    }
+    throw_on_nth_move& operator=(throw_on_nth_move&&) = default;
+};
+int throw_on_nth_move::moves = 0;
+int throw_on_nth_move::throw_at = -1;
+
+auto returns_throwing_move() CO2_BEG(task<throw_on_nth_move>, ()) {
+    CO2_RETURN(throw_on_nth_move{});
+}
+CO2_END
+
+struct throwing_move_handler {
+    int moves_left;
+    bool moved_out{false};
+    int* invocations;
+
+    throwing_move_handler(int left, int* inv) : moves_left{left}, invocations{inv} {}
+    throwing_move_handler(throwing_move_handler const&) = delete;
+    throwing_move_handler& operator=(throwing_move_handler const&) = delete;
+    throwing_move_handler(throwing_move_handler&& o) : moves_left{o.moves_left - 1}, invocations{o.invocations} {
+        AW_CHECK(!o.moved_out); // 绝不允许对已移走的 Handler 二次移动（Red #1）！
+        o.moved_out = true;
+        if (moves_left <= 0) throw std::runtime_error{"handler move failed"};
+    }
+
+    void operator()(std::exception_ptr, int) {
+        AW_CHECK(!moved_out);
+        ++*invocations;
+    }
+};
+
+void throwingResultMoveStillCompletesOrUnwindsCleanly() {
+    for (int k = 1; k <= 6; ++k) {
+        aw::manual_executor ctx;
+        throw_on_nth_move::moves = 0;
+        throw_on_nth_move::throw_at = k;
+        bool cb_called = false;
+        std::exception_ptr got_err;
+        bool run_threw = false;
+        aw::co_spawn(ctx, returns_throwing_move(), [&](std::exception_ptr e, throw_on_nth_move) {
+            cb_called = true;
+            got_err = e;
+        });
+        try {
+            ctx.run();
+        } catch (std::runtime_error const&) {
+            run_threw = true;
+        }
+        // 要么移动尚未发生（正常完成），要么交付给回调，要么在终端阶段从 run 抛出；绝不丢失或崩溃。
+        AW_CHECK((cb_called && (!got_err || !!got_err)) || run_threw);
+    }
+    throw_on_nth_move::throw_at = -1;
+
+    // Handler 自身在交付阶段移动抛出：绝不二次移动已移走的 Handler，异常从 run 传出。
+    {
+        aw::manual_executor ctx;
+        int inv = 0;
+        // 第 1 次移动进 entry_frame_impl::handler_ 成功，第 2 次在 deliver 构造 op_type 时抛出
+        aw::co_spawn(ctx, value(5), throwing_move_handler{2, &inv});
+        bool caught = false;
+        try {
+            ctx.run();
+        } catch (std::runtime_error const& e) {
+            caught = std::string{e.what()} == "handler move failed";
+        }
+        AW_CHECK(caught && inv == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -348,5 +475,7 @@ int main() {
     pendingExceptionHoldsOnlyRealExceptions();
     spawnHandsTheExceptionOverByMove();
     exceptionHandoffEmptiesTheSource();
+    lateCancelEmitAfterExecutorDestroyedIsSafe();
+    throwingResultMoveStillCompletesOrUnwindsCleanly();
     return 0;
 }

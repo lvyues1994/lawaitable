@@ -194,6 +194,34 @@ void awaitedCoSpawnRethrows() {
     AW_CHECK(caught);
 }
 
+// F-20 回归：initiation 在接管 handler 之前抛出时，异常经协程错误通道传播到完成 token。
+struct throwing_initiation {
+    template <class H> void operator()(H&&) const { throw std::runtime_error{"init failed"}; }
+};
+
+template <class Token> auto async_throw_on_init(Token&& token) {
+    return aw::async_initiate<Token, void(std::error_code, int)>(throwing_initiation{}, token);
+}
+
+auto awaits_throwing_init() CO2_BEG(task<int>, (), int v{};) {
+    CO2_AWAIT_SET(v, async_throw_on_init(aw::use_awaitable));
+    CO2_RETURN(v);
+}
+CO2_END
+
+void throwingInitiationPropagatesToToken() {
+    aw::manual_executor ctx;
+    std::future<int> f = aw::co_spawn(ctx, awaits_throwing_init(), aw::use_future);
+    ctx.run();
+    bool caught = false;
+    try {
+        static_cast<void>(f.get());
+    } catch (std::runtime_error const& e) {
+        caught = std::string{e.what()} == "init failed";
+    }
+    AW_CHECK(caught);
+}
+
 } // namespace
 
 int main() {
@@ -207,5 +235,6 @@ int main() {
     foreignCompletionResumesOnTheExecutor();
     coSpawnCanBeAwaited();
     awaitedCoSpawnRethrows();
+    throwingInitiationPropagatesToToken();
     return 0;
 }
