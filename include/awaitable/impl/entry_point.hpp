@@ -90,14 +90,14 @@ class spawn_cancellation_bridge {
     bool is_active() const noexcept { return active_.load(std::memory_order_acquire); }
 
     template <class Executor> void emit_or_post(Executor const& ex, cancellation_type type) {
-        if (!is_active()) return;
+        std::unique_lock<std::mutex> lock{mutex_};
+        if (!active_.load(std::memory_order_relaxed)) return;
         if (ex.running_in_this_thread()) {
             // 已在串行化的目标 executor 线程上，直接触发内部 signal，不持锁重入。
+            lock.unlock();
             signal_.emit(type);
             return;
         }
-        std::lock_guard<std::mutex> lock{mutex_};
-        if (!active_.load(std::memory_order_relaxed)) return;
         add_ref();
         ex.post(spawn_emit_op{bridge_ref{this}, type});
     }
