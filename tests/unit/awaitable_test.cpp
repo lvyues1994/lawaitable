@@ -436,7 +436,12 @@ void throwingResultMoveStillCompletesOrUnwindsCleanly() {
             run_threw = true;
         }
         // 要么移动尚未发生（正常完成），要么交付给回调，要么在终端阶段从 run 抛出；绝不丢失或崩溃。
-        AW_CHECK((cb_called && (!got_err || !!got_err)) || run_threw);
+        bool const move_threw = throw_on_nth_move::moves >= k;
+        if (move_threw) {
+            AW_CHECK((cb_called && got_err) || run_threw);
+        } else {
+            AW_CHECK(cb_called && !got_err && !run_threw);
+        }
     }
     throw_on_nth_move::throw_at = -1;
 

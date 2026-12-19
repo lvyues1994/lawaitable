@@ -224,7 +224,8 @@ template <class T, class Executor> class channel {
         case channel_policy::block:
             return send_status::full;
         case channel_policy::drop_oldest:
-            discarded.emplace(pop_front());
+            discarded.emplace(std::move(*ring_[head_])); // 先构造 discarded，成功后才摘除旧元素
+            drop_front();
             ++dropped_; // 弹出成功后立即计数，配合锁外 drop_guard 保证异常下计数与回调一致（Red #3）
             push_back(std::move(value));
             return send_status::dropped;
@@ -509,12 +510,10 @@ template <class T, class Executor> class channel {
         ring_[index].emplace(std::move(value));
         ++count_;
     }
-    T pop_front() {
-        T value(std::move(*ring_[head_]));
+    void drop_front() noexcept {
         ring_[head_].reset();
         if (++head_ == capacity_) head_ = 0U;
         --count_;
-        return value;
     }
 
     mutable std::mutex mutex_;

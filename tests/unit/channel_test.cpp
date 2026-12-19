@@ -710,7 +710,7 @@ void throwing_move_preserves_queue_invariants() {
         AW_CHECK(ch.try_send(boom_move{55}));
 
         boom_move incoming{66};
-        boom_move::countdown = 3; // pop_front + emplace(discarded) 成功，push_back 抛出
+        boom_move::countdown = 2; // emplace(discarded) 成功，push_back 抛出
         bool caught = false;
         try {
             static_cast<void>(ch.try_send(std::move(incoming)));
@@ -720,6 +720,30 @@ void throwing_move_preserves_queue_invariants() {
         AW_CHECK(caught);
         boom_move::countdown = -1;
         AW_CHECK(ch.dropped() == 1U && dropped_seen == 55);
+    }
+
+    // 6. drop_oldest 在构造 discarded 时移动抛出：旧元素保留在缓冲中，不计数也不回调
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 1U, aw::channel_policy::drop_oldest};
+        int dropped_seen = -1;
+        ch.set_drop_handler([&](boom_move&& m) { dropped_seen = m.v; });
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{55}));
+
+        boom_move incoming{66};
+        boom_move::countdown = 1; // emplace(discarded) 抛出
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_send(std::move(incoming)));
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught);
+        boom_move::countdown = -1;
+        AW_CHECK(ch.dropped() == 0U && dropped_seen == -1 && ch.size() == 1U);
+        auto got = ch.try_receive();
+        AW_CHECK(got.has_value() && got->v == 55);
     }
 }
 
