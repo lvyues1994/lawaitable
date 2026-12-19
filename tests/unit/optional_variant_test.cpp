@@ -67,6 +67,34 @@ struct TrackedThrowOnMove {
 int TrackedThrowOnMove::live = 0;
 int TrackedThrowOnMove::throw_countdown = -1;
 
+#if CO2_CPLUSPLUS < 201703L
+struct ThrowingDefaultArgument {
+    static bool throw_on_destroy;
+    ~ThrowingDefaultArgument() noexcept(false) {
+        if (throw_on_destroy) throw std::runtime_error{"argument destruction failed"};
+    }
+};
+bool ThrowingDefaultArgument::throw_on_destroy = false;
+
+struct TrackedDefaultArgument {
+    static int live;
+    static bool throw_in_constructor;
+
+    explicit TrackedDefaultArgument(int) { ++live; }
+    TrackedDefaultArgument(TrackedDefaultArgument const&, ThrowingDefaultArgument const& = {}) {
+        if (throw_in_constructor) throw std::runtime_error{"copy failed"};
+        ++live;
+    }
+    TrackedDefaultArgument(TrackedDefaultArgument&&, ThrowingDefaultArgument const& = {}) {
+        if (throw_in_constructor) throw std::runtime_error{"move failed"};
+        ++live;
+    }
+    ~TrackedDefaultArgument() { --live; }
+};
+int TrackedDefaultArgument::live = 0;
+bool TrackedDefaultArgument::throw_in_constructor = false;
+#endif
+
 void optionalBasics() {
     aw::optional<int> empty;
     AW_CHECK(!empty.has_value());
@@ -207,6 +235,46 @@ void variantThrowingMoveAssignmentSafety() {
     AW_CHECK(TrackedThrowOnMove::live == 0);
 }
 
+#if CO2_CPLUSPLUS < 201703L
+void variantThrowingDefaultArgumentSafety() {
+    using variant_type = aw::variant<int, TrackedDefaultArgument>;
+    for (bool move : {false, true}) {
+        for (bool assignment : {false, true}) {
+            for (int failure = 0; failure != 3; ++failure) {
+                variant_type src{aw::in_place_index<1>(), 77};
+                variant_type dst{aw::in_place_index<0>(), 10};
+                TrackedDefaultArgument::throw_in_constructor = failure == 1;
+                ThrowingDefaultArgument::throw_on_destroy = failure == 2;
+                bool caught = false;
+                try {
+                    if (assignment) {
+                        if (move) dst = std::move(src);
+                        else dst = src;
+                    } else {
+                        if (move) {
+                            variant_type result{std::move(src)};
+                            AW_CHECK(result.index() == 1U);
+                        } else {
+                            variant_type result{src};
+                            AW_CHECK(result.index() == 1U);
+                        }
+                    }
+                } catch (std::runtime_error const&) {
+                    caught = true;
+                }
+                TrackedDefaultArgument::throw_in_constructor = false;
+                ThrowingDefaultArgument::throw_on_destroy = false;
+                AW_CHECK(caught == (failure != 0));
+                AW_CHECK(src.index() == 1U);
+                AW_CHECK(!assignment || (failure == 0 ? dst.index() == 1U : dst.valueless_by_exception()));
+                AW_CHECK(TrackedDefaultArgument::live == (assignment && failure == 0 ? 2 : 1));
+            }
+        }
+    }
+    AW_CHECK(TrackedDefaultArgument::live == 0);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -214,5 +282,8 @@ int main() {
     optionalMoveOnlyAndTraits();
     variantBasicsAndConstAccess();
     variantThrowingMoveAssignmentSafety();
+#if CO2_CPLUSPLUS < 201703L
+    variantThrowingDefaultArgumentSafety();
+#endif
     return 0;
 }

@@ -74,14 +74,26 @@ template <class T, class... Ts> struct variant_ops<T, Ts...> {
     }
     static void move(std::size_t index, void* to, void* from) {
         if (index == 0U) {
-            ::new (to) T(std::move(*static_cast<T*>(from)));
+            T* constructed = nullptr;
+            try {
+                constructed = ::new (to) T(std::move(*static_cast<T*>(from)));
+            } catch (...) {
+                if (constructed != nullptr) constructed->~T();
+                throw;
+            }
         } else {
             variant_ops<Ts...>::move(index - 1U, to, from);
         }
     }
     static void copy(std::size_t index, void* to, void const* from) {
         if (index == 0U) {
-            ::new (to) T(*static_cast<T const*>(from));
+            T* constructed = nullptr;
+            try {
+                constructed = ::new (to) T(*static_cast<T const*>(from));
+            } catch (...) {
+                if (constructed != nullptr) constructed->~T();
+                throw;
+            }
         } else {
             variant_ops<Ts...>::copy(index - 1U, to, from);
         }
