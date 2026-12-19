@@ -25,6 +25,10 @@ aw_unit_test(channel_test)
 aw_contract_test(channel_drop_zero_capacity_contract_test)
 aw_unit_test(channel_alloc_test)
 
+add_executable(aw-multi-tu-odr-test multi_tu_odr_test.cpp multi_tu_odr_other.cpp)
+aw_configure_test(aw-multi-tu-odr-test)
+add_test(NAME aw-multi-tu-odr-test COMMAND aw-multi-tu-odr-test)
+
 # §2.2：每个公共头都能单独包含（每个头生成一个只包含它两次的 TU）。
 file(GLOB_RECURSE AW_PUBLIC_HEADERS RELATIVE ${PROJECT_SOURCE_DIR}/include CONFIGURE_DEPENDS
      ${PROJECT_SOURCE_DIR}/include/*.hpp)

@@ -5,13 +5,14 @@
 #include <utility>
 
 #include "awaitable/async_result.hpp"
+#include "awaitable/impl/config.hpp"
 
 namespace aw {
 
 struct detached_t {
     constexpr detached_t() noexcept = default;
 };
-constexpr detached_t detached{};
+AW_DEFINE_TAG_OBJECT(detached_t, detached);
 
 namespace detail {
 // §7.2 第 3 条：非空 exception_ptr 在交付点重抛（相对 asio 的偏离）；其余参数忽略。

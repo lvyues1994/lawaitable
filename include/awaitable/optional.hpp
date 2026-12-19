@@ -21,7 +21,15 @@ namespace aw {
 struct nullopt_t {
     explicit constexpr nullopt_t(int) noexcept {}
 };
-constexpr nullopt_t nullopt{0};
+namespace detail {
+template <class Dummy = void> struct nullopt_holder {
+    static constexpr nullopt_t value{0};
+};
+template <class Dummy> constexpr nullopt_t nullopt_holder<Dummy>::value;
+} // namespace detail
+namespace {
+constexpr nullopt_t const& nullopt = detail::nullopt_holder<>::value;
+}
 
 struct bad_optional_access : std::logic_error {
     bad_optional_access() : std::logic_error{"bad optional access"} {}

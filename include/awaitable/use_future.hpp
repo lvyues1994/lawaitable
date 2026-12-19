@@ -8,13 +8,14 @@
 #include <utility>
 
 #include "awaitable/async_result.hpp"
+#include "awaitable/impl/config.hpp"
 
 namespace aw {
 
 struct use_future_t {
     constexpr use_future_t() noexcept = default;
 };
-constexpr use_future_t use_future{};
+AW_DEFINE_TAG_OBJECT(use_future_t, use_future);
 
 namespace detail {
 

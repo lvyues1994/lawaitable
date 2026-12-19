@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "awaitable/core/config.hpp"
+#include "awaitable/impl/config.hpp"
 
 // co2：与 C++20 [thread.stoptoken] 同形的协作式取消：stop_source / stop_token /
 // stop_callback。语义逐条对齐标准：
@@ -30,10 +31,10 @@
 namespace aw {
 
 struct nostopstate_t {
-    explicit nostopstate_t() = default;
+    explicit constexpr nostopstate_t() noexcept = default;
 };
 
-constexpr nostopstate_t nostopstate{};
+AW_DEFINE_TAG_OBJECT(nostopstate_t, nostopstate);
 
 struct stop_token;
 struct stop_source;
