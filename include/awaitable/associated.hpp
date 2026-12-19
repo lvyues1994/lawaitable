@@ -77,16 +77,50 @@ executor_binder<typename std::decay<H>::type, Executor> bind_executor(Executor c
     return executor_binder<typename std::decay<H>::type, Executor>{ex, std::forward<H>(h)};
 }
 
+namespace detail {
+
+// 绑定器的所有权标记：移动时转移，被移走或已调用的绑定器析构时不再清槽。
+struct binder_ownership {
+    bool owns{true};
+    binder_ownership() noexcept = default;
+    binder_ownership(binder_ownership const&) noexcept = default;
+    binder_ownership(binder_ownership&& other) noexcept : owns{other.owns} { other.owns = false; }
+    binder_ownership& operator=(binder_ownership const&) noexcept = default;
+    binder_ownership& operator=(binder_ownership&& other) noexcept {
+        owns = other.owns;
+        other.owns = false;
+        return *this;
+    }
+};
+
+struct unassociated_executor {};
+
+struct clear_slot_op {
+    cancellation_slot slot;
+    void operator()() { slot.clear(); }
+};
+
+} // namespace detail
+
 template <class Handler> class cancellation_slot_binder {
   public:
     template <class H>
     cancellation_slot_binder(cancellation_slot slot, H&& h) : slot_{slot}, handler_(std::forward<H>(h)) {}
+    cancellation_slot_binder(cancellation_slot_binder const&) = default;
+    cancellation_slot_binder(cancellation_slot_binder&&) = default;
+    cancellation_slot_binder& operator=(cancellation_slot_binder const&) = default;
+    cancellation_slot_binder& operator=(cancellation_slot_binder&&) = default;
+    // 操作丢弃回调或 initiation 在接管前抛出：同样清掉自定义 slot 上的处理器，避免其指向已销毁的操作。
+    ~cancellation_slot_binder() {
+        if (ownership_.owns) clear_abandoned(detail::has_pinned_executor<Handler>{});
+    }
     cancellation_slot get_cancellation_slot() const noexcept { return slot_; }
     Handler& get() noexcept { return handler_; }
     Handler const& get() const noexcept { return handler_; }
 
     template <class... Args>
     auto operator()(Args&&... args) -> decltype(std::declval<Handler&>()(std::forward<Args>(args)...)) {
+        ownership_.owns = false;
         clear_if_pinned(detail::has_pinned_executor<Handler>{});
         return handler_(std::forward<Args>(args)...);
     }
@@ -103,8 +137,24 @@ template <class Handler> class cancellation_slot_binder {
         if (slot_.is_connected()) cancellation_slot{slot_}.clear();
     }
 
+    void clear_abandoned(std::false_type) noexcept {}
+    // 自定义 slot 与协程恢复串行于同一 executor：不在其线程上时投递清理。
+    void clear_abandoned(std::true_type) noexcept {
+        if (!slot_.is_connected()) return;
+        auto ex = get_associated_executor(handler_, detail::unassociated_executor{});
+        if (!ex.running_in_this_thread()) {
+            try {
+                ex.post(detail::clear_slot_op{slot_});
+                return;
+            } catch (...) {
+            }
+        }
+        slot_.clear();
+    }
+
     cancellation_slot slot_;
     Handler handler_;
+    detail::binder_ownership ownership_;
 };
 
 template <class H>

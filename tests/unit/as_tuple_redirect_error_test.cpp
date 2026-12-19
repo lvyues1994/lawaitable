@@ -214,6 +214,23 @@ auto await_wrapped_throw(aw::cancellation_slot slot)
 }
 CO2_END
 
+// 操作在 slot 上装好处理器后于接管前抛出：自定义 slot 不得残留处理器。
+struct install_then_throw_init {
+    template <class H> void operator()(H&& h) const {
+        aw::cancellation_slot slot = aw::get_associated_cancellation_slot(h);
+        if (slot.is_connected()) slot.template emplace<aw_test::noop_cancel_handler>();
+        throw std::runtime_error{"install then throw"};
+    }
+};
+template <class Token> auto async_install_then_throw(Token&& tok) {
+    return aw::async_initiate<Token, void(std::error_code)>(install_then_throw_init{}, tok);
+}
+auto await_install_then_throw(aw::cancellation_slot slot) CO2_BEG(task<void>, (slot)) {
+    CO2_AWAIT(async_install_then_throw(aw::bind_cancellation_slot(slot, aw::use_awaitable)));
+    CO2_RETURN();
+}
+CO2_END
+
 void bindersComposeInAnyOrder() {
     // 1. bind_executor(ex2, use_future)
     {
@@ -295,6 +312,37 @@ void bindersComposeInAnyOrder() {
             static_cast<void>(f.get());
         } catch (std::runtime_error const& e) {
             caught = std::string{e.what()} == "wrapped init failed";
+        }
+        AW_CHECK(caught);
+    }
+
+    // 7. 操作丢弃 bind_cancellation_slot(custom_slot, use_awaitable) 回调时清掉 custom_slot，晚到 emit 无害
+    {
+        aw::cancellation_signal custom_sig;
+        aw::manual_executor ctx;
+        {
+            aw_test::manual_event<ex_t> ev{ctx.get_executor()};
+            aw::co_spawn(ctx, await_with_custom_slot(&ev, custom_sig.slot()), aw::detached);
+            ctx.run();
+            AW_CHECK(ev.waiting() && custom_sig.slot().has_handler());
+        }
+        ctx.run();
+        AW_CHECK(!custom_sig.slot().has_handler());
+        custom_sig.emit(aw::cancellation_type::terminal);
+    }
+
+    // 8. initiation 在 custom_slot 上装好处理器后于接管前抛出：清掉 custom_slot，异常照常传播
+    {
+        aw::cancellation_signal custom_sig;
+        aw::manual_executor ctx;
+        std::future<void> f = aw::co_spawn(ctx, await_install_then_throw(custom_sig.slot()), aw::use_future);
+        ctx.run();
+        AW_CHECK(!custom_sig.slot().has_handler());
+        bool caught = false;
+        try {
+            f.get();
+        } catch (std::runtime_error const& e) {
+            caught = std::string{e.what()} == "install then throw";
         }
         AW_CHECK(caught);
     }
