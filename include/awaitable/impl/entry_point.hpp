@@ -76,7 +76,8 @@ class spawn_cancellation_bridge {
     void release() noexcept {
         if (refs_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
             this->~spawn_cancellation_bridge();
-            recycling_deallocate(mem_tag::cancellation_signal, this, sizeof(spawn_cancellation_bridge));
+            recycling_deallocate(mem_tag::cancellation_signal, this, sizeof(spawn_cancellation_bridge),
+                                 alignof(spawn_cancellation_bridge));
         }
     }
 
@@ -137,13 +138,13 @@ template <class Executor> struct spawn_cancellation_handler {
 // 入口帧内存的两种来源：co_spawn 从回收缓存单独分配；运算符的组状态把入口帧嵌在自己的
 // 那一块里（验收修订第 2 项），入口帧销毁时只析构、再通知所有者。
 struct recycled_entry_storage {
-    void release(void* memory, std::size_t size) noexcept {
-        recycling_deallocate(mem_tag::awaitable_frame, memory, size);
+    void release(void* memory, std::size_t size, std::size_t align) noexcept {
+        recycling_deallocate(mem_tag::awaitable_frame, memory, size, align);
     }
 };
 template <class Owner> struct owned_entry_storage {
     Owner* owner;
-    void release(void*, std::size_t) noexcept { owner->release_child(); }
+    void release(void*, std::size_t, std::size_t) noexcept { owner->release_child(); }
 };
 
 // §7.2：手写入口帧。状态机：开始（压入用户帧）→ 运行中 → [启动期完成：先 post] → 交付。
@@ -159,7 +160,8 @@ class entry_frame_impl final : public entry_frame_base<Executor>, private Storag
         try {
             return ::new (memory) entry_frame_impl(ex, std::move(user), std::forward<H>(handler));
         } catch (...) {
-            recycling_deallocate(mem_tag::awaitable_frame, memory, sizeof(entry_frame_impl));
+            recycling_deallocate(mem_tag::awaitable_frame, memory, sizeof(entry_frame_impl),
+                                 alignof(entry_frame_impl));
             throw;
         }
     }
@@ -211,7 +213,7 @@ class entry_frame_impl final : public entry_frame_base<Executor>, private Storag
         entry_frame_impl* const self = from(header);
         Storage storage(static_cast<Storage&>(*self));
         self->~entry_frame_impl();
-        storage.release(self, sizeof(entry_frame_impl));
+        storage.release(self, sizeof(entry_frame_impl), alignof(entry_frame_impl));
     }
 
     static co2::detail::FrameHeader* step_entry(co2::detail::FrameHeader* header) {

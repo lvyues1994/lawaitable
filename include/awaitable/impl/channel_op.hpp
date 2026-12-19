@@ -8,11 +8,66 @@
 #include <utility>
 
 #include "awaitable/associated.hpp"
+#include "awaitable/core/detail/over_aligned.hpp"
 #include "awaitable/exec/detail/recycling_allocator.hpp"
 #include "awaitable/optional.hpp"
 
 namespace aw {
 namespace detail {
+
+// C3 第 2 条 / F-11：构造时一次分配的环形缓冲，支持 C++14 下 alignof(T) > max_align_t 的超对齐元素。
+template <class T> class channel_ring_storage {
+  public:
+    using slot_type = aw::optional<T>;
+    static_assert(std::is_nothrow_default_constructible<slot_type>::value,
+                  "channel_ring_storage requires noexcept default-constructible optional<T>");
+
+    explicit channel_ring_storage(std::size_t count) : count_{count} {
+        if (count == 0U) return;
+        constexpr std::size_t max_bytes =
+            static_cast<std::size_t>(-1) - alignof(slot_type) - sizeof(void*);
+        if (count > max_bytes / sizeof(slot_type)) throw std::bad_alloc{};
+        std::size_t const bytes = count * sizeof(slot_type);
+        raw_ = allocate_raw(bytes, co2::detail::IsOverAligned<slot_type>{});
+        for (std::size_t i = 0U; i != count; ++i) {
+            ::new (static_cast<void*>(raw_ + i * sizeof(slot_type))) slot_type();
+        }
+    }
+
+    channel_ring_storage(channel_ring_storage const&) = delete;
+    channel_ring_storage& operator=(channel_ring_storage const&) = delete;
+
+    ~channel_ring_storage() {
+        if (raw_ == nullptr) return;
+        for (std::size_t i = count_; i != 0U; --i) {
+            (*this)[i - 1U].~slot_type();
+        }
+        deallocate_raw(raw_, co2::detail::IsOverAligned<slot_type>{});
+    }
+
+    slot_type& operator[](std::size_t index) noexcept {
+        return *co2::detail::launderPointer(
+            reinterpret_cast<slot_type*>(raw_ + index * sizeof(slot_type)));
+    }
+
+  private:
+    static unsigned char* allocate_raw(std::size_t bytes, std::false_type) {
+        return static_cast<unsigned char*>(::operator new(bytes));
+    }
+    static unsigned char* allocate_raw(std::size_t bytes, std::true_type) {
+        void* const block =
+            ::operator new(co2::detail::overAlignedBlockSize(bytes, alignof(slot_type)));
+        return static_cast<unsigned char*>(
+            co2::detail::placeOverAligned(block, bytes, alignof(slot_type)));
+    }
+    static void deallocate_raw(unsigned char* ptr, std::false_type) noexcept { ::operator delete(ptr); }
+    static void deallocate_raw(unsigned char* ptr, std::true_type) noexcept {
+        ::operator delete(co2::detail::overAlignedBlockOf(ptr));
+    }
+
+    unsigned char* raw_{nullptr};
+    std::size_t count_{0U};
+};
 
 // channel 规格增补 C2：可默认构造的 T 原样交付，否则交付 aw::optional<T>（同主规格 D8）。
 template <class T>
@@ -137,7 +192,7 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
     static void do_free(base* b) noexcept {
         auto* const self = static_cast<channel_op*>(b);
         self->~channel_op();
-        recycling_deallocate(mem_tag::channel_op, self, sizeof(channel_op));
+        recycling_deallocate(mem_tag::channel_op, self, sizeof(channel_op), alignof(channel_op));
     }
 
     static typename base::vtable const* table() noexcept {
@@ -146,23 +201,21 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
     }
 
     template <class H> static channel_op* create_receive(Executor const& ex, H&& h) {
-        static_assert(alignof(channel_op) <= alignof(std::max_align_t), "channel: over-aligned handler");
         void* const memory = recycling_allocate(mem_tag::channel_op, sizeof(channel_op), alignof(channel_op));
         try {
             return ::new (memory) channel_op(ex, std::forward<H>(h));
         } catch (...) {
-            recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op));
+            recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op), alignof(channel_op));
             throw;
         }
     }
 
     template <class H> static channel_op* create_send(Executor const& ex, T&& v, H&& h) {
-        static_assert(alignof(channel_op) <= alignof(std::max_align_t), "channel: over-aligned handler");
         void* const memory = recycling_allocate(mem_tag::channel_op, sizeof(channel_op), alignof(channel_op));
         try {
             return ::new (memory) channel_op(ex, std::move(v), std::forward<H>(h));
         } catch (...) {
-            recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op));
+            recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op), alignof(channel_op));
             throw;
         }
     }

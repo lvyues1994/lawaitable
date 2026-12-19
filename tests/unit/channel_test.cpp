@@ -757,6 +757,42 @@ void slot_queries_and_replacement_do_not_deadlock() {
     ctx.run();
 }
 
+// F-11 回归：C++14/17/20 下超对齐元素（alignas(64)）在缓冲路径与等待节点路径均严格按 64B 对齐。
+struct alignas(64) aligned64_msg {
+    int seq{0};
+    unsigned char payload[60]{};
+};
+
+void over_aligned_channel_buffered_and_queued() {
+    aw::manual_executor ctx;
+    // 先分配小块扰动堆偏移，检验环形缓冲在 C++14 下仍满足 64B 对齐
+    void* perturb = ::operator new(16U);
+    {
+        aw::channel<aligned64_msg, ex_t> buffered{ctx, 3U};
+        AW_CHECK(buffered.try_send(aligned64_msg{11}));
+        AW_CHECK(buffered.try_send(aligned64_msg{22}));
+        auto a = buffered.try_receive();
+        auto b = buffered.try_receive();
+        AW_CHECK(a && b && a->seq == 11 && b->seq == 22);
+    }
+    {
+        aw::channel<aligned64_msg, ex_t> unbuffered{ctx, 0U};
+        int recv_seq = 0;
+        bool sent = false;
+        unbuffered.async_send(aligned64_msg{99}, [&](std::error_code ec) {
+            AW_CHECK(!ec);
+            sent = true;
+        });
+        unbuffered.async_receive([&](std::error_code ec, aligned64_msg m) {
+            AW_CHECK(!ec);
+            recv_seq = m.seq;
+        });
+        ctx.run();
+        AW_CHECK(sent && recv_seq == 99);
+    }
+    ::operator delete(perturb);
+}
+
 } // namespace
 
 int main() {
@@ -790,5 +826,6 @@ int main() {
     strand_affinity();
     throwing_move_preserves_queue_invariants();
     slot_queries_and_replacement_do_not_deadlock();
+    over_aligned_channel_buffered_and_queued();
     return 0;
 }

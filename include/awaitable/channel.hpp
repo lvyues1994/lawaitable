@@ -7,7 +7,6 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "awaitable/associated.hpp"
 #include "awaitable/async_result.hpp"
@@ -45,10 +44,9 @@ template <class T, class Executor> class channel {
     using receive_type = detail::channel_receive_type<T>;
 
     channel(Executor const& ex, std::size_t capacity, channel_policy policy = channel_policy::block)
-        : ex_{ex}, capacity_{capacity}, policy_{policy} {
+        : ex_{ex}, capacity_{capacity}, policy_{policy}, ring_{capacity} {
         // C3 第 1 条：没有缓冲区时“满了就丢”没有意义。
         CO2_CONTRACT_CHECK(capacity != 0U || policy == channel_policy::block);
-        ring_.resize(capacity);
     }
 
     template <class Context, class = decltype(std::declval<Context&>().get_executor())>
@@ -523,7 +521,7 @@ template <class T, class Executor> class channel {
     Executor ex_;
     std::size_t capacity_;
     channel_policy policy_;
-    std::vector<aw::optional<T>> ring_;
+    detail::channel_ring_storage<T> ring_;
     std::size_t head_{0U};
     std::size_t count_{0U};
     bool open_{true};

@@ -57,7 +57,8 @@ template <class Executor, class T, class U, class Handler> class pair_group_stat
         try {
             return ::new (memory) pair_group_state(std::forward<H>(handler), ex, cond);
         } catch (...) {
-            recycling_deallocate(mem_tag::parallel_group, memory, sizeof(pair_group_state));
+            recycling_deallocate(mem_tag::parallel_group, memory, sizeof(pair_group_state),
+                                 alignof(pair_group_state));
             throw;
         }
     }
@@ -89,7 +90,8 @@ template <class Executor, class T, class U, class Handler> class pair_group_stat
     void release() noexcept {
         if (refs_.fetch_sub(1U, std::memory_order_acq_rel) != 1U) return;
         this->~pair_group_state();
-        recycling_deallocate(mem_tag::parallel_group, this, sizeof(pair_group_state));
+        recycling_deallocate(mem_tag::parallel_group, this, sizeof(pair_group_state),
+                             alignof(pair_group_state));
     }
 
     struct forward_cancel {

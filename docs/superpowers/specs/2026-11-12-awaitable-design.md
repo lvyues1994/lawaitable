@@ -153,7 +153,7 @@ docs/
 | `include/co2/detail/await_slot.hpp` | 64 B awaiter 槽，超过时退回堆分配 | — |
 | `include/co2/detail/awaitable.hpp` | `operator co_await` 查找（含 `__cpp_impl_coroutine` 分支）、`getAwaiter` | 02 |
 | `include/co2/detail/frame.hpp` | 帧布局、ramp（`runRamp`）、promise 要求检查 | 01、02 |
-| `include/co2/detail/move_only_function.hpp` | 测试夹具的 `callback.hpp` 和 storage_tests 要用。新层不使用 | — |
+| `include/co2/detail/move_only_function.hpp` | 测试夹具的 `callback.hpp`、`storage_tests` 以及 `channel::set_drop_handler` 使用 | — |
 | `include/co2/detail/over_aligned.hpp` | 超对齐分配（C++14 没有对齐版 `new`） | — |
 | `include/co2/detail/preprocessor.hpp` | 宏工具 | — |
 | `include/co2/detail/result_storage.hpp` | 值 / 异常的结果存储 | — |
@@ -563,8 +563,8 @@ public:
 template <class Token, class... Signatures> struct async_result;   // 定制点
 template <class Token, class Signature, class Initiation, class... Args>
 auto async_initiate(Initiation&& init, Token& token, Args&&... args);
-template <class T, class Default = void> struct associated_executor;          // T::executor_type / get_executor()
-template <class T, class Default = cancellation_slot> struct associated_cancellation_slot;
+template <class T, class Default> struct associated_executor;                 // T::executor_type / get_executor()
+template <class T> struct associated_cancellation_slot;
 template <class Executor, class H> auto bind_executor(Executor const&, H&&);
 template <class H> auto bind_cancellation_slot(cancellation_slot, H&&);
 ```

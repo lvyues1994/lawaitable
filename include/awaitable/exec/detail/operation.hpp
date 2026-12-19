@@ -37,7 +37,8 @@ template <class F> struct function_operation final : operation {
         // 先把函数移到栈上并归还内存，再执行：执行期间投递的下一个 operation 能复用这块内存。
         F function(std::move(self->function_));
         self->~function_operation();
-        recycling_deallocate(mem_tag::executor_function, self, sizeof(function_operation));
+        recycling_deallocate(mem_tag::executor_function, self, sizeof(function_operation),
+                             alignof(function_operation));
         if (invoke) function();
     }
 
@@ -51,7 +52,7 @@ template <class F> operation* make_function_operation(F&& f) {
     try {
         return ::new (memory) op_type(std::forward<F>(f));
     } catch (...) {
-        recycling_deallocate(mem_tag::executor_function, memory, sizeof(op_type));
+        recycling_deallocate(mem_tag::executor_function, memory, sizeof(op_type), alignof(op_type));
         throw;
     }
 }
