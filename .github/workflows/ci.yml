@@ -72,14 +72,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc-14, clang-18]
+        compiler: [gcc-14, clang-18, clang-18-libcxx]
         preset: [debug, release, asan, tsan]
         std: [14, 17, 20]
+        exclude:
+          # Ubuntu 预编译的 libc++.so / libc++abi.so 未带 TSan 插桩，异常引用计数与线程原语会误报。
+          - compiler: clang-18-libcxx
+            preset: tsan
         include:
           - compiler: gcc-14
             cxx: g++-14
+            cxx_arg: ""
           - compiler: clang-18
             cxx: clang++-18
+            cxx_arg: ""
+          - compiler: clang-18-libcxx
+            cxx: clang++-18
+            cxx_arg: "-stdlib=libc++"
     env:
       CXX: ${{ matrix.cxx }}
     steps:
@@ -93,7 +102,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build g++-14 clang-18 libclang-rt-18-dev
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14 clang-18 libclang-rt-18-dev libc++-18-dev libc++abi-18-dev
           cmake --version
           "$CXX" --version
       - name: Allow sanitizer shadow mappings
@@ -111,10 +120,21 @@ jobs:
           -DAW_TEST_CXX_STANDARD=${{ matrix.std }}
           -DAW_ASIO_ROOT="$GITHUB_WORKSPACE/_deps/asio"
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ${{ matrix.cxx_arg && format('-DCMAKE_CXX_COMPILER_ARG1={0}', matrix.cxx_arg) || '' }}
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - name: Check libc++ linkage
+        if: matrix.compiler == 'clang-18-libcxx'
+        run: ldd build/${{ matrix.preset }}/tests/unit/aw-awaitable-test | tee /dev/stderr | grep -q 'libc++\.so'
       - name: Test
-        run: ctest --preset ${{ matrix.preset }} --parallel 4 --timeout 300
+        run: |
+          if [ "${{ matrix.compiler }}" = "clang-18-libcxx" ] && [ "${{ matrix.preset }}" = "asan" ]; then
+            # Ubuntu 预编译的 libc++.so（operator new）与 libc++abi.so（free）释放 __libcpp_refstring 时触发 ASan 跨库配对检查。
+            ASAN_OPTIONS="detect_leaks=1:alloc_dealloc_mismatch=0" UBSAN_OPTIONS="print_stacktrace=1" \
+              ctest --test-dir build/asan --output-on-failure --parallel 4 --timeout 300
+          else
+            ctest --preset ${{ matrix.preset }} --parallel 4 --timeout 300
+          fi
 
   android:
     # 交叉编译库和全部测试（不运行：runner 上没有设备）。NDK 固定 r25c（Clang 14 + libc++），

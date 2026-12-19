@@ -80,7 +80,7 @@ CO2_END
 
 | 平台 | 工具链 | 状态 |
 | --- | --- | --- |
-| Linux x86_64 | GCC 14、Clang 18/20（libstdc++ / libc++） | CI 全矩阵：Debug / Release / ASan+UBSan / TSan × C++14/17/20 |
+| Linux x86_64 | GCC 14、Clang 18（libstdc++ / libc++） | CI 矩阵：libstdc++ Debug / Release / ASan+UBSan / TSan × C++14/17/20；libc++ Debug / Release / ASan+UBSan × C++14/17/20（Clang 20 + 插桩 libc++ 本地矩阵验证） |
 | Android arm64-v8a / x86_64 | NDK r25c（Clang 14 + libc++，`android-24` 起） | 库与全部测试交叉编译通过（C++14/17/20）；CI 有 arm64 交叉编译 job |
 | QNX 7.1 aarch64le / x86_64 | SDP 7.1 的 qcc / q++（GCC 8.3 + LLVM libc++） | 用 qcc 交叉编译库与全部测试通过：aarch64le Release C++14/17/20 + Debug C++17，x86_64 Release C++17；需要 QNX 许可证，不进 CI |
 
