@@ -15,6 +15,7 @@
 
 // §12 第 25 行：a && b 是 wait_for_one_error，a || b 是 wait_for_one_success（asio
 // experimental/awaitable_operators.hpp:75-300）。用法：using namespace aw::awaitable_operators;
+// 多线程 thread_pool 上使用 || / && 时协程须绑定 aw::strand（内部胜出取消需要串行访问取消状态，§6.2 第 7 条）。
 namespace aw {
 namespace detail {
 

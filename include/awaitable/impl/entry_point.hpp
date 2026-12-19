@@ -285,6 +285,10 @@ template <class Executor> struct initiate_co_spawn {
     template <class Handler, class T> void operator()(Handler&& handler, awaitable<T, Executor> a) const {
         using handler_type = typename std::decay<Handler>::type;
         cancellation_slot const slot = get_associated_cancellation_slot(handler);
+        if (slot.is_connected()) {
+            // §6.2 第 7 条 / C4 第 3 条：多线程 thread_pool 上带外部取消 slot 的协程须绑定 strand。
+            CO2_CONTRACT_CHECK(executor_serializes_execution(ex));
+        }
         auto* const entry = entry_frame_impl<Executor, T, handler_type>::create(
             ex, std::move(a), std::forward<Handler>(handler));
         awaitable_thread<Executor> thread{entry};

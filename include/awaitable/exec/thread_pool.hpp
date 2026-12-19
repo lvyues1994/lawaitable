@@ -557,4 +557,12 @@ class thread_pool final : public scheduler {
     }
 };
 
+namespace detail {
+
+inline bool executor_serializes_execution(basic_executor<thread_pool> const& ex) noexcept {
+    return ex.context().thread_count() == 1U;
+}
+
+} // namespace detail
+
 } // namespace aw

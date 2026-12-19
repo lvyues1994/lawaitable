@@ -219,6 +219,8 @@ template <class Executor> struct initiate_pair_group {
         using handler_type = typename std::decay<Handler>::type;
         using state_type = pair_group_state<Executor, T, U, handler_type>;
         Executor const ex = handler.get_executor(); // 只配合 use_awaitable：回调就是执行线程
+        // §6.2 第 7 条 / §6.3：运算符内部胜出取消经 ex.dispatch 触发 signal::emit；多线程池须绑定 strand。
+        CO2_CONTRACT_CHECK(executor_serializes_execution(ex));
         state_type* const state = state_type::create(std::forward<Handler>(handler), ex, cond);
         state->start(std::move(t), std::move(u));
     }

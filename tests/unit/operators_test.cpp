@@ -10,8 +10,10 @@
 #include "awaitable/awaitable.hpp"
 #include "awaitable/cancel/cancellation_signal.hpp"
 #include "awaitable/co_spawn.hpp"
+#include "awaitable/exec/strand.hpp"
 #include "awaitable/multiple_exceptions.hpp"
 #include "awaitable/operators.hpp"
+#include "awaitable/sync_wait.hpp"
 #include "awaitable/use_awaitable.hpp"
 #include "awaitable/use_future.hpp"
 #include "awaitable/variant.hpp"
@@ -230,6 +232,35 @@ void non_default_constructible_values() {
     AW_CHECK(run(ctx, non_default(ctx.get_executor())) == 9);
 }
 
+auto pool_leaf(int v) CO2_BEG((aw::pool_awaitable<int>), (v)) { CO2_RETURN(v); }
+CO2_END
+
+auto pool_and() CO2_BEG((aw::pool_awaitable<int>), (), std::tuple<int, int> r{};) {
+    CO2_AWAIT_SET(r, pool_leaf(3) && pool_leaf(4));
+    CO2_RETURN(std::get<0>(r) + std::get<1>(r));
+}
+CO2_END
+
+using strand_pool_ex = aw::strand<aw::thread_pool::executor_type>;
+auto strand_leaf(int v) CO2_BEG((aw::awaitable<int, strand_pool_ex>), (v)) { CO2_RETURN(v); }
+CO2_END
+
+auto strand_or() CO2_BEG((aw::awaitable<int, strand_pool_ex>), (), aw::variant<int, int> r{};) {
+    CO2_AWAIT_SET(r, strand_leaf(11) || strand_leaf(22));
+    CO2_RETURN(r.index() == 0U ? aw::get<0>(r) : aw::get<1>(r));
+}
+CO2_END
+
+void serialized_pool_and_strand_work() {
+    aw::thread_pool single{1U};
+    AW_CHECK(aw::sync_wait(single.get_executor(), pool_and()) == 7);
+
+    aw::thread_pool multi{2U};
+    strand_pool_ex s = aw::make_strand(multi.get_executor());
+    int const v = aw::sync_wait(s, strand_or());
+    AW_CHECK(v == 11 || v == 22);
+}
+
 // 验收修订第 2 项：|| / && 的子执行线程入口帧与组状态合并为一次分配。
 // 稳态（预热 100 次后）每次运算的全局 operator new 次数 ≤ asio 的 5 次。
 auto ready(int v) CO2_BEG(task<int>, (v)) { CO2_RETURN(v); }
@@ -284,6 +315,7 @@ int main() {
     or_result_shapes();
     parent_cancellation_reaches_both_children();
     non_default_constructible_values();
+    serialized_pool_and_strand_work();
     operators_steady_state_allocations();
     return 0;
 }

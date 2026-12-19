@@ -477,7 +477,7 @@ public:
 
 - 父执行线程收到的取消，会转给 `||` / `&&` 的所有子执行线程。
 - 某个子线程决出结果后，其余子线程收到 `cancellation_type::all`，与 asio `wait_for_one` / `wait_for_one_success` / `wait_for_one_error` 的默认值相同（experimental/cancellation_condition.hpp:41-69）。
-- 两个子执行线程的入口帧嵌在组状态那一块内存里（`mem_tag::parallel_group`），不单独分配。组状态按引用计数释放：两个入口帧各一份、交付一份、每个在途的 emit 操作一份。所有对子执行线程的 emit（父取消转发、决出结果后的取消）都先 `dispatch` 到组的 executor，这与 co_spawn 取消桥的 `spawn_cancellation_handler` 语义相同。（2026-11-13 验收修订第 2 项）
+- 两个子执行线程的入口帧嵌在组状态那一块内存里（`mem_tag::parallel_group`），不单独分配。组状态按引用计数释放：两个入口帧各一份、交付一份、每个在途的 emit 操作一份。所有对子执行线程的 emit（父取消转发、决出结果后的取消）都先 `dispatch` 到组的 executor，这与 co_spawn 取消桥的 `spawn_cancellation_handler` 语义相同；因此在多线程 `thread_pool` 上使用 `||` / `&&`（以及带关联取消 slot 的 `co_spawn`）时，协程须绑定 `aw::strand`（违反为契约违规）。（2026-11-13 验收修订第 2 项）
 
 ### 6.4 stop_token 适配器
 
