@@ -59,12 +59,24 @@ void channel_post_receive(Executor const& fallback, Handler&& handler, std::erro
     target.post(channel_receive_completion<handler_type, T>{std::forward<Handler>(handler), ec, std::move(value)});
 }
 
-// 等待节点（C6）。prev / next / value / ec 只在 channel 的锁内修改；queued 也只在锁内写，
-// slot 处理器在锁外读它，已出队就不再碰 channel。节点按引用计数释放：队列一份，slot 处理器一份。
+// 等待节点状态（C6 扩展）：
+// - init：锁外已构造并装好 slot 处理器，尚未入队；
+// - queued：已在 channel 锁内挂入等待队列；
+// - done：已完成、已取消或已丢弃（slot 处理器读到它后绝不再触碰 channel）；
+// - cancel_early：入队加锁前收到 slot 取消请求。
+enum class channel_node_state : unsigned char {
+    init = 0U,
+    queued = 1U,
+    done = 2U,
+    cancel_early = 3U
+};
+
+// 等待节点（C6）。prev / next / value / ec 只在独占阶段或 channel 的锁内修改；
+// 节点按引用计数释放：创建/队列方一份，slot 处理器一份。
 template <class T> struct channel_node {
     struct vtable {
         void (*complete)(channel_node*); // 移出回调并投递；只调用一次
-        void (*discard)(channel_node*) noexcept; // 销毁回调而不调用
+        void (*discard)(channel_node*) noexcept; // 销毁回调与暂存值而不调用
         void (*free)(channel_node*) noexcept;
     };
 
@@ -82,7 +94,7 @@ template <class T> struct channel_node {
     vtable const* vt;
     channel_node* prev{nullptr};
     channel_node* next{nullptr};
-    std::atomic<bool> queued{false};
+    std::atomic<channel_node_state> state{channel_node_state::init};
     std::atomic<unsigned> refs{1U};
     bool is_send;
     std::error_code ec{};
@@ -95,6 +107,13 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
     template <class H>
     channel_op(Executor const& ex, H&& h) : base{table(), Send}, fallback{ex}, handler(std::forward<H>(h)) {}
 
+    template <class H>
+    channel_op(Executor const& ex, T&& v, H&& h) : base{table(), Send}, fallback{ex} {
+        // 先移动构造发送值，再移动构造 handler：若移动 T 抛出，调用方的 handler 尚未被搬走。
+        this->value.emplace(std::move(v));
+        this->handler.emplace(std::forward<H>(h));
+    }
+
     static void do_complete(base* b) {
         auto* const self = static_cast<channel_op*>(b);
         Handler h(std::move(*self->handler));
@@ -102,6 +121,7 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
         post(self, std::move(h), std::integral_constant<bool, Send>{});
     }
     static void post(channel_op* self, Handler&& h, std::true_type) {
+        self->value.reset();
         channel_post_send(self->fallback, std::move(h), self->ec);
     }
     static void post(channel_op* self, Handler&& h, std::false_type) {
@@ -109,7 +129,11 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
         self->value.reset();
         channel_post_receive<T>(self->fallback, std::move(h), self->ec, std::move(v));
     }
-    static void do_discard(base* b) noexcept { static_cast<channel_op*>(b)->handler.reset(); }
+    static void do_discard(base* b) noexcept {
+        auto* const self = static_cast<channel_op*>(b);
+        self->value.reset();
+        self->handler.reset();
+    }
     static void do_free(base* b) noexcept {
         auto* const self = static_cast<channel_op*>(b);
         self->~channel_op();
@@ -121,11 +145,22 @@ template <class T, class Executor, class Handler, bool Send> struct channel_op f
         return &instance;
     }
 
-    template <class H> static channel_op* create(Executor const& ex, H&& h) {
+    template <class H> static channel_op* create_receive(Executor const& ex, H&& h) {
         static_assert(alignof(channel_op) <= alignof(std::max_align_t), "channel: over-aligned handler");
         void* const memory = recycling_allocate(mem_tag::channel_op, sizeof(channel_op), alignof(channel_op));
         try {
             return ::new (memory) channel_op(ex, std::forward<H>(h));
+        } catch (...) {
+            recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op));
+            throw;
+        }
+    }
+
+    template <class H> static channel_op* create_send(Executor const& ex, T&& v, H&& h) {
+        static_assert(alignof(channel_op) <= alignof(std::max_align_t), "channel: over-aligned handler");
+        void* const memory = recycling_allocate(mem_tag::channel_op, sizeof(channel_op), alignof(channel_op));
+        try {
+            return ::new (memory) channel_op(ex, std::move(v), std::forward<H>(h));
         } catch (...) {
             recycling_deallocate(mem_tag::channel_op, memory, sizeof(channel_op));
             throw;
