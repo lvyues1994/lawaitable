@@ -88,19 +88,34 @@ template <class Executor, class... Ts> struct sync_resume_op {
     }
 };
 
+// on_suspend 栈上的发起上下文：同时记录 expected_entry 防栈地址 ABA，并在包装器析构时回收未接管的执行线程。
+template <class Executor> struct op_init_context {
+    entry_frame_base<Executor>* expected_entry;
+    entry_frame_base<Executor>* reclaimed{nullptr};
+};
+
 // §8.3：完成回调。移动持有执行线程；关联 executor / slot 来自执行线程（asio :804-1018）。
 template <class Executor, class Signature> class awaitable_async_op_handler;
 
 template <class Executor, class... Ts>
 class awaitable_async_op_handler<Executor, void(Ts...)> : public awaitable_thread<Executor> {
   public:
+    using aw_pinned_executor_tag = void;
+
     awaitable_async_op_handler(awaitable_thread<Executor>&& thread, std::tuple<Ts&...>** result,
-                               void const* initiating_key) noexcept
-        : awaitable_thread<Executor>{std::move(thread)}, result_{result}, key_{initiating_key} {}
+                               op_init_context<Executor>* ctx) noexcept
+        : awaitable_thread<Executor>{std::move(thread)}, result_{result}, ctx_{ctx} {}
     awaitable_async_op_handler(awaitable_async_op_handler&&) noexcept = default;
 
+    ~awaitable_async_op_handler() {
+        if (this->entry_point() != nullptr && initiating_marker() == ctx_ &&
+            this->entry_point() == ctx_->expected_entry) {
+            ctx_->reclaimed = this->release_entry();
+        }
+    }
+
     void operator()(Ts... args) {
-        if (initiating_marker() == key_) {
+        if (initiating_marker() == ctx_ && this->entry_point() == ctx_->expected_entry) {
             // initiation 在自己的栈里同步调用了回调：不在这里 pump，先 post。
             Executor ex = this->get_executor();
             ex.post(sync_resume_op<Executor, Ts...>{awaitable_thread<Executor>{std::move(*this)},
@@ -117,7 +132,7 @@ class awaitable_async_op_handler<Executor, void(Ts...)> : public awaitable_threa
 
   private:
     std::tuple<Ts&...>** result_;
-    void const* key_;
+    op_init_context<Executor>* ctx_;
 };
 
 // §8.3：直接 awaiter，不为 use_awaitable 另开协程帧（asio :1020-1085）。
@@ -162,23 +177,32 @@ class async_op_awaiter<void(Ts...), RequiredExecutor, Initiation, Args...> {
     template <class Executor> static void on_suspend(void* arg) {
         async_op_awaiter* const self = static_cast<async_op_awaiter*>(arg);
         auto* const frame = static_cast<awaitable_frame_base<Executor>*>(self->frame_);
-        initiating_scope scope{self};
-        awaitable_async_op_handler<Executor, void(Ts...)> handler{std::move(*frame->detach_thread()),
-                                                                  &self->result_, self};
+        awaitable_thread<Executor>* const detached = frame->detach_thread();
+        op_init_context<Executor> ctx{detached->entry_point()};
+        initiating_scope scope{&ctx};
         try {
+            awaitable_async_op_handler<Executor, void(Ts...)> handler{std::move(*detached), &self->result_,
+                                                                      &ctx};
             // 回调可能在别的线程恢复帧并销毁本 awaiter，所以先把 init 和参数移到本栈上，
             // initiate 期间与之后都不再访问 self。
             Initiation init(std::move(self->init_));
             std::tuple<Args...> args(std::move(self->args_));
             initiate(init, std::move(handler), args, std::index_sequence_for<Args...>{});
         } catch (...) {
-            if (handler.entry_point() == nullptr) throw;
-            // initiation 在接管 handler 之前抛出：经协程错误通道恢复，不丢失完成 token。
-            handler.get_cancellation_slot().clear();
+            if (ctx.reclaimed == nullptr) throw;
+            // initiation（含 as_tuple / redirect_error / bind_* 外层包装）在持久接管前抛出：
+            // 经协程错误通道恢复，不丢失完成 token。
+            awaitable_thread<Executor> recovered{ctx.reclaimed};
+            recovered.get_cancellation_slot().clear();
             frame->pending_exception_.store(std::current_exception());
             self->frame_ = &frame->pending_exception_;
-            Executor ex = handler.get_executor();
-            ex.post(resume_thread_op<Executor>{awaitable_thread<Executor>{std::move(handler)}});
+            Executor ex = recovered.get_executor();
+            ex.post(resume_thread_op<Executor>{std::move(recovered)});
+            return;
+        }
+        if (ctx.reclaimed != nullptr) {
+            // 操作丢弃了回调且未抛出（§11）：照常经 executor 展开帧栈。
+            awaitable_thread<Executor> abandoned{ctx.reclaimed};
         }
     }
 

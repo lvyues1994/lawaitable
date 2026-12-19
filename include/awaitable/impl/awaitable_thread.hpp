@@ -98,6 +98,12 @@ template <class Executor> class awaitable_thread {
     entry_frame_base<Executor>* entry_point() const noexcept { return bottom_of_stack_; }
     awaitable_frame_base<Executor>* frame() const noexcept { return bottom_of_stack_->top_of_stack_; }
 
+    entry_frame_base<Executor>* release_entry() noexcept {
+        entry_frame_base<Executor>* const e = bottom_of_stack_;
+        bottom_of_stack_ = nullptr;
+        return e;
+    }
+
     // asio :753-757 与 impl/awaitable.ipp:31-43：在“启动中”标记下 pump。
     void launch() {
         launching_scope scope{static_cast<void const*>(bottom_of_stack_)};

@@ -3,7 +3,9 @@
 #include <type_traits>
 #include <utility>
 
+#include "awaitable/async_result.hpp"
 #include "awaitable/cancel/cancellation_signal.hpp"
+#include "awaitable/core/contract.hpp"
 
 namespace aw {
 
@@ -53,16 +55,25 @@ template <class Handler, class Executor> class executor_binder {
     template <class H>
     executor_binder(Executor const& ex, H&& h) : executor_{ex}, handler_(std::forward<H>(h)) {}
     executor_type get_executor() const noexcept { return executor_; }
+    Handler& get() noexcept { return handler_; }
     Handler const& get() const noexcept { return handler_; }
-    template <class... Args> void operator()(Args&&... args) { handler_(std::forward<Args>(args)...); }
+    template <class... Args>
+    auto operator()(Args&&... args) -> decltype(std::declval<Handler&>()(std::forward<Args>(args)...)) {
+        return handler_(std::forward<Args>(args)...);
+    }
+    template <class H = Handler, class... Args>
+    auto operator()(Args&&... args) const
+        -> decltype(std::declval<H const&>()(std::forward<Args>(args)...)) {
+        return handler_(std::forward<Args>(args)...);
+    }
 
   private:
     Executor executor_;
     Handler handler_;
 };
 
-template <class Executor, class H> executor_binder<typename std::decay<H>::type, Executor>
-bind_executor(Executor const& ex, H&& h) {
+template <class Executor, class H>
+executor_binder<typename std::decay<H>::type, Executor> bind_executor(Executor const& ex, H&& h) {
     return executor_binder<typename std::decay<H>::type, Executor>{ex, std::forward<H>(h)};
 }
 
@@ -71,16 +82,34 @@ template <class Handler> class cancellation_slot_binder {
     template <class H>
     cancellation_slot_binder(cancellation_slot slot, H&& h) : slot_{slot}, handler_(std::forward<H>(h)) {}
     cancellation_slot get_cancellation_slot() const noexcept { return slot_; }
+    Handler& get() noexcept { return handler_; }
     Handler const& get() const noexcept { return handler_; }
-    template <class... Args> void operator()(Args&&... args) { handler_(std::forward<Args>(args)...); }
+
+    template <class... Args>
+    auto operator()(Args&&... args) -> decltype(std::declval<Handler&>()(std::forward<Args>(args)...)) {
+        clear_if_pinned(detail::has_pinned_executor<Handler>{});
+        return handler_(std::forward<Args>(args)...);
+    }
+    template <class H = Handler, class... Args>
+    auto operator()(Args&&... args) const
+        -> decltype(std::declval<H const&>()(std::forward<Args>(args)...)) {
+        clear_if_pinned(detail::has_pinned_executor<Handler>{});
+        return handler_(std::forward<Args>(args)...);
+    }
 
   private:
+    void clear_if_pinned(std::false_type) const noexcept {}
+    void clear_if_pinned(std::true_type) const {
+        if (slot_.is_connected()) cancellation_slot{slot_}.clear();
+    }
+
     cancellation_slot slot_;
     Handler handler_;
 };
 
-template <class H> cancellation_slot_binder<typename std::decay<H>::type>
-bind_cancellation_slot(cancellation_slot slot, H&& h) {
+template <class H>
+cancellation_slot_binder<typename std::decay<H>::type> bind_cancellation_slot(cancellation_slot slot,
+                                                                              H&& h) {
     return cancellation_slot_binder<typename std::decay<H>::type>{slot, std::forward<H>(h)};
 }
 
@@ -96,6 +125,70 @@ struct associated_executor<cancellation_slot_binder<Handler>, Default> {
     using type = typename associated_executor<Handler, Default>::type;
     static type get(cancellation_slot_binder<Handler> const& b, Default const& d) noexcept {
         return associated_executor<Handler, Default>::get(b.get(), d);
+    }
+};
+
+namespace detail {
+
+template <class Handler, class Executor>
+struct has_pinned_executor<executor_binder<Handler, Executor>> : has_pinned_executor<Handler> {};
+template <class Handler>
+struct has_pinned_executor<cancellation_slot_binder<Handler>> : has_pinned_executor<Handler> {};
+
+template <class Executor, class Handler>
+void check_pinned_executor(Executor const&, Handler const&, std::false_type) noexcept {}
+
+template <class Executor, class Handler>
+void check_pinned_executor(Executor const& ex, Handler const& h, std::true_type) {
+    using pinned_type = typename associated_executor<Handler, Executor>::type;
+    static_assert(std::is_same<Executor, pinned_type>::value,
+                  "bind_executor: cannot rebind use_awaitable to a different executor type (§7.3)");
+    CO2_CONTRACT_CHECK(ex == get_associated_executor(h, ex));
+}
+
+template <class Initiation, class Executor> struct executor_binder_initiation {
+    Initiation init;
+    Executor ex;
+    template <class Handler, class... Args> void operator()(Handler&& handler, Args&&... args) {
+        using handler_type = typename std::decay<Handler>::type;
+        check_pinned_executor(ex, handler, has_pinned_executor<handler_type>{});
+        std::move(init)(executor_binder<handler_type, Executor>{ex, std::forward<Handler>(handler)},
+                        std::forward<Args>(args)...);
+    }
+};
+
+template <class Initiation> struct cancellation_slot_binder_initiation {
+    Initiation init;
+    cancellation_slot slot;
+    template <class Handler, class... Args> void operator()(Handler&& handler, Args&&... args) {
+        using handler_type = typename std::decay<Handler>::type;
+        std::move(init)(cancellation_slot_binder<handler_type>{slot, std::forward<Handler>(handler)},
+                        std::forward<Args>(args)...);
+    }
+};
+
+} // namespace detail
+
+// F-06：使 bind_executor / bind_cancellation_slot 作为外层完成 token 适配器与 use_future /
+// detached / as_tuple / redirect_error 等任意顺序组合。
+template <class Token, class Executor, class Signature>
+struct async_result<executor_binder<Token, Executor>, Signature> {
+    template <class Initiation, class RawToken, class... Args>
+    static auto initiate(Initiation&& init, RawToken&& token, Args&&... args) {
+        return async_initiate<detail::forward_like_t<RawToken, Token>, Signature>(
+            detail::executor_binder_initiation<typename std::decay<Initiation>::type, Executor>{
+                std::forward<Initiation>(init), token.get_executor()},
+            token.get(), std::forward<Args>(args)...);
+    }
+};
+
+template <class Token, class Signature> struct async_result<cancellation_slot_binder<Token>, Signature> {
+    template <class Initiation, class RawToken, class... Args>
+    static auto initiate(Initiation&& init, RawToken&& token, Args&&... args) {
+        return async_initiate<detail::forward_like_t<RawToken, Token>, Signature>(
+            detail::cancellation_slot_binder_initiation<typename std::decay<Initiation>::type>{
+                std::forward<Initiation>(init), token.get_cancellation_slot()},
+            token.get(), std::forward<Args>(args)...);
     }
 };
 
