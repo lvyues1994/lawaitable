@@ -96,8 +96,23 @@ struct binder_ownership {
 struct unassociated_executor {};
 
 struct clear_slot_op {
+    explicit clear_slot_op(cancellation_slot s) noexcept : slot{s} {}
+    clear_slot_op(clear_slot_op const&) = delete;
+    clear_slot_op& operator=(clear_slot_op const&) = delete;
+    clear_slot_op(clear_slot_op&& other) noexcept : slot{other.slot} {
+        other.slot = cancellation_slot{};
+    }
+    clear_slot_op& operator=(clear_slot_op&&) = delete;
+    ~clear_slot_op() { clear(); }
+    void operator()() { clear(); }
+
+  private:
+    void clear() {
+        cancellation_slot pending = slot;
+        slot = cancellation_slot{};
+        if (pending.is_connected()) pending.clear();
+    }
     cancellation_slot slot;
-    void operator()() { slot.clear(); }
 };
 
 } // namespace detail
