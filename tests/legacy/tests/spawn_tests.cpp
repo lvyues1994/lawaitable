@@ -9,18 +9,22 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include "co2/coroutine.hpp"
 #include "co2/detail/result_storage.hpp"
 #include "co2/env.hpp"
 #include "co2/manual_executor.hpp"
+#include "co2/optional.hpp"
+#include "co2/result.hpp"
 #include "co2/scheduler.hpp"
 #include "co2/spawn.hpp"
 #include "co2/stop_token.hpp"
 #include "co2/sync_wait.hpp"
 #include "co2/task.hpp"
 #include "co2/thread_pool.hpp"
+#include "co2/unstoppable.hpp"
 
 namespace {
 
@@ -79,6 +83,27 @@ void spawnOnAThreadPoolJoinsFromTheCallingThread() {
     CHECK(counter.load() == 1);
 }
 
+// join() 的返回值与 syncWait 同形：结果放在 optional 里，void 用 Unit 占位。
+void joinReturnsAnOptional() {
+    co2::ManualExecutor executor;
+    std::atomic<int> counter{0};
+    auto value = co2::spawn(executor, answer(5));
+    auto done = co2::spawn(executor, touch(counter));
+    static_assert(std::is_same<decltype(value.join()), co2::optional<int>>::value,
+                  "JoinHandle<int>::join() must return co2::optional<int>");
+    static_assert(
+        std::is_same<decltype(done.join()), co2::optional<co2::Unit>>::value,
+        "JoinHandle<void>::join() must return co2::optional<co2::Unit>");
+    CHECK(executor.run() == 2U);
+
+    co2::optional<int> const joined = value.join();
+    CHECK(joined.has_value());
+    CHECK(*joined == 5);
+    CHECK(done.join().has_value());
+    CHECK(counter.load() == 1);
+}
+
+#if CO2_HAS_EXCEPTIONS
 auto failing() CO2_BEG(co2::Task<int>, ()) {
     throw ExpectedError{};
     CO2_RETURN(0);
@@ -96,6 +121,7 @@ void joinRethrowsTheTaskException() {
     }
     CHECK(thrown);
 }
+#endif
 
 auto uniqueAnswer() CO2_BEG(co2::Task<std::unique_ptr<int>>, ()) {
     CO2_RETURN(std::unique_ptr<int>{new int{9}});
@@ -104,7 +130,7 @@ CO2_END
 
 void joinMovesOutMoveOnlyResults() {
     co2::ThreadPool pool{1U};
-    auto result = co2::spawn(pool, uniqueAnswer()).join();
+    auto result = *co2::spawn(pool, uniqueAnswer()).join();
     CHECK(result != nullptr && *result == 9);
 }
 
@@ -144,13 +170,15 @@ void awaitingAnAlreadyCompletedHandleDoesNotSuspend() {
 // ---------------------------------------------------------------------------
 // stop_token：请求、观察、传播
 
+// 自己轮询令牌、自己决定什么时候结束。scheduleOn 是取消点，所以这里的 hop 用
+// unstoppable 包住：否则协程会在 hop 回来时就以已停止结束，走不到下面的 CO2_RETURN。
 auto spinUntilStopped(co2::ThreadPool& pool)
     CO2_BEG(co2::Task<int>, (pool), co2::stop_token token; int hops{};) {
     CO2_AWAIT_SET(token, co2::getStopToken());
     CHECK(token.stop_possible());
     while (not token.stop_requested()) {
         ++hops;
-        CO2_AWAIT(co2::scheduleOn(pool));
+        CO2_AWAIT(co2::unstoppable(co2::scheduleOn(pool)));
     }
     CO2_RETURN(hops);
 }
@@ -164,6 +192,23 @@ void requestStopIsObservedThroughGetStopToken() {
     CHECK(handle.requestStop());
     CHECK(handle.getStopToken().stop_requested());
     CHECK(handle.join() >= 0);
+}
+
+auto hopsForever(co2::ThreadPool& pool) CO2_BEG(co2::Task<int>, (pool)) {
+    for (;;)
+        CO2_AWAIT(co2::scheduleOn(pool));
+}
+CO2_END
+
+// 不轮询也能取消：scheduleOn 是取消点，停止请求之后的下一次 hop 回来时 Task 以已停止
+// 结束，join() 返回空的 optional。
+void requestStopEndsAHoppingTaskAtItsNextHop() {
+    co2::ThreadPool pool{2U};
+    auto handle = co2::spawn(pool, hopsForever(pool));
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    CHECK(not handle.isReady());
+    CHECK(handle.requestStop());
+    CHECK(not handle.join().has_value());
 }
 
 auto guardedSpin(co2::ThreadPool& pool, std::atomic<int>& destroyed)
@@ -182,7 +227,8 @@ void droppingAJoinHandleRequestsStopAndDetaches() {
         co2::ThreadPool pool{2U};
         for (int i = 0; i < 8; ++i)
             co2::spawn(pool, guardedSpin(pool, destroyed));
-        // 句柄已全部丢弃：每个 Task 收到停止请求、跑完、帧被销毁——线程池析构会排空。
+        // 句柄已全部丢弃：每个 Task 收到停止请求，在下一次 hop 回来时以已停止结束，帧被
+        // 销毁——线程池析构会排空。
     }
     CHECK(destroyed.load() == 8);
 }
@@ -304,16 +350,44 @@ void joinHandlesAreMovable() {
     CHECK(third.join() == 3);
 }
 
+// 借用等待（CO2_AWAIT 左值 JoinHandle）挂起期间移动 JoinHandle（新旧都活着，codex#12）：
+// 等待者记的是任务帧，不是 JoinHandle 里 Task 成员的地址，完成后照样取得到结果。
+auto answerLater() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(5); }
+CO2_END
+
+auto borrowsTheHandle(co2::JoinHandle<int>& handle)
+    CO2_BEG(co2::Task<int>, (handle), int value{};) {
+    CO2_AWAIT_SET(value, handle); // 左值：借用，不取走所有权
+    CO2_RETURN(value);
+}
+CO2_END
+
+void aJoinHandleMayBeMovedWhileABorrowedAwaitIsSuspended() {
+    co2::ManualExecutor executor;
+    auto handle = co2::spawn(executor, answerLater());
+    auto waiter = borrowsTheHandle(handle);
+    co2::detail::TaskAccess::start(waiter, co2::noop_coroutine()); // 挂在 handle 上
+    CHECK(not co2::detail::TaskAccess::isDone(waiter));
+    auto moved = std::move(handle); // 两个 JoinHandle 都活着
+    executor.run();                 // 被 spawn 的任务完成，恢复等待者
+    CHECK(co2::detail::TaskAccess::isDone(waiter));
+    CHECK(co2::detail::TaskAccess::takeResult(waiter) == 5);
+}
+
 } // namespace
 
 int main() {
     spawnOnAManualExecutorStartsWhenItRuns();
     spawnOnAThreadPoolJoinsFromTheCallingThread();
+    joinReturnsAnOptional();
+#if CO2_HAS_EXCEPTIONS
     joinRethrowsTheTaskException();
+#endif
     joinMovesOutMoveOnlyResults();
     joinHandlesAreAwaitable();
     awaitingAnAlreadyCompletedHandleDoesNotSuspend();
     requestStopIsObservedThroughGetStopToken();
+    requestStopEndsAHoppingTaskAtItsNextHop();
     droppingAJoinHandleRequestsStopAndDetaches();
     childTasksInheritTheParentsToken();
     descendantsOfAForeignPromiseKeepTheInheritedTokenAlive();
@@ -321,5 +395,6 @@ int main() {
     spawnWithAnAlreadyStoppedParentStartsStopped();
     destroyingACompletedJoinHandleDoesNotRequestStop();
     joinHandlesAreMovable();
+    aJoinHandleMayBeMovedWhileABorrowedAwaitIsSuspended();
     return 0;
 }

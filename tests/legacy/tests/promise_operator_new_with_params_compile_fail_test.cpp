@@ -7,27 +7,17 @@
 // 定义 CO2_EXPECT_COMPILE_FAILURE 时本文件必须编不过；不定义时是对照，必须能编过。
 
 #include <cstddef>
-#include <cstdlib>
-#include <new>
 
 #include "co2/coroutine.hpp"
 
 struct AllocatingTask {
     struct promise_type {
 #ifdef CO2_EXPECT_COMPILE_FAILURE
-        static void* operator new(std::size_t size, int) {
-            void* const memory = std::malloc(size);
-            if (memory == nullptr) throw std::bad_alloc{};
-            return memory;
-        }
+        static void* operator new(std::size_t, int);
 #else
-        static void* operator new(std::size_t size) {
-            void* const memory = std::malloc(size);
-            if (memory == nullptr) throw std::bad_alloc{};
-            return memory;
-        }
+        static void* operator new(std::size_t);
 #endif
-        static void operator delete(void* const memory) noexcept { std::free(memory); }
+        static void operator delete(void*) noexcept;
 
         AllocatingTask get_return_object() noexcept { return {}; }
         co2::suspend_never initial_suspend() noexcept { return {}; }

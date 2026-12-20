@@ -14,7 +14,7 @@ template <class Token> struct as_tuple_t {
     Token token_;
 };
 
-template <class Token> as_tuple_t<typename std::decay<Token>::type> as_tuple(Token&& token) {
+template <class Token> constexpr as_tuple_t<typename std::decay<Token>::type> as_tuple(Token&& token) {
     return as_tuple_t<typename std::decay<Token>::type>{std::forward<Token>(token)};
 }
 
@@ -28,11 +28,23 @@ template <class Handler, class... Ts> class as_tuple_handler<Handler, void(Ts...
 
     void operator()(Ts... args) { handler_(std::tuple<Ts...>(std::move(args)...)); }
 
+    template <class H = Handler,
+              typename std::enable_if<
+                  std::is_same<void, decltype(static_cast<void>(
+                                         std::declval<H const&>()(std::declval<std::tuple<Ts...>>())))>::value,
+                  int>::type = 0>
+    void operator()(Ts... args) const {
+        handler_(std::tuple<Ts...>(std::move(args)...));
+    }
+
     Handler const& get() const noexcept { return handler_; }
 
   private:
     Handler handler_;
 };
+
+template <class Handler, class Signature>
+struct has_pinned_executor<as_tuple_handler<Handler, Signature>> : has_pinned_executor<Handler> {};
 
 template <class Initiation, class Signature> struct as_tuple_initiation {
     Initiation init;
@@ -48,7 +60,7 @@ template <class Initiation, class Signature> struct as_tuple_initiation {
 template <class Token, class... Ts> struct async_result<as_tuple_t<Token>, void(Ts...)> {
     template <class Initiation, class RawToken, class... Args>
     static auto initiate(Initiation&& init, RawToken&& token, Args&&... args) {
-        return async_initiate<Token, void(std::tuple<Ts...>)>(
+        return async_initiate<detail::forward_like_t<RawToken, Token>, void(std::tuple<Ts...>)>(
             detail::as_tuple_initiation<typename std::decay<Initiation>::type, void(Ts...)>{
                 std::forward<Initiation>(init)},
             token.token_, std::forward<Args>(args)...);

@@ -15,6 +15,7 @@
 
 // §12 第 25 行：a && b 是 wait_for_one_error，a || b 是 wait_for_one_success（asio
 // experimental/awaitable_operators.hpp:75-300）。用法：using namespace aw::awaitable_operators;
+// 多线程 thread_pool 上使用 || / && 时协程须绑定 aw::strand（内部胜出取消需要串行访问取消状态，§6.2 第 7 条）。
 namespace aw {
 namespace detail {
 
@@ -103,7 +104,7 @@ inline void rethrow_and(std::exception_ptr const& e0, std::exception_ptr const& 
 template <class T, class U, class Executor>
 auto and_impl(awaitable<T, Executor> t, awaitable<U, Executor> u)
     CO2_BEG((awaitable<typename and_join<T, U>::type, Executor>), (t, u), pair_outcome<T, U> out{};) {
-    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_error, std::move(t), std::move(u), use_awaitable));
+    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_error, std::move(t), std::move(u), use_awaitable_t<>{}));
     rethrow_and(out.e0, out.e1);
     CO2_RETURN(and_join<T, U>::make(out));
 }
@@ -112,7 +113,7 @@ CO2_END
 template <class T, class U, class Executor>
 auto and_void_impl(awaitable<T, Executor> t, awaitable<U, Executor> u)
     CO2_BEG((awaitable<void, Executor>), (t, u), pair_outcome<T, U> out{};) {
-    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_error, std::move(t), std::move(u), use_awaitable));
+    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_error, std::move(t), std::move(u), use_awaitable_t<>{}));
     rethrow_and(out.e0, out.e1);
     CO2_RETURN();
 }
@@ -122,7 +123,7 @@ CO2_END
 template <class T, class U, class Executor>
 auto or_impl(awaitable<T, Executor> t, awaitable<U, Executor> u)
     CO2_BEG((awaitable<typename or_join<T, U>::type, Executor>), (t, u), pair_outcome<T, U> out{};) {
-    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_success, std::move(t), std::move(u), use_awaitable));
+    CO2_AWAIT_SET(out, async_pair_group(group_condition::one_success, std::move(t), std::move(u), use_awaitable_t<>{}));
     if (out.first == 0U) {
         if (!out.e0) CO2_RETURN(or_join<T, U>::left(out));
         if (!out.e1) CO2_RETURN(or_join<T, U>::right(out));

@@ -35,7 +35,7 @@ template <class Promise> stop_token stopTokenOfPromise(Promise&, long) noexcept 
 template <class Promise>
 stop_token stopTokenOfHandle(coroutine_handle<Promise> const handle,
                              std::false_type) noexcept {
-    return stopTokenOfPromise(handle.promise(), 0);
+    return ::co2::detail::stopTokenOfPromise(handle.promise(), 0);
 }
 
 template <class Promise>
@@ -46,7 +46,7 @@ stop_token stopTokenOfHandle(coroutine_handle<Promise>, std::true_type) noexcept
 // 等待者的 stop_token：类型擦除的 coroutine_handle<> 没有 promise，得到空 token。
 template <class Promise>
 stop_token stopTokenOf(coroutine_handle<Promise> const handle) noexcept {
-    return stopTokenOfHandle(handle, std::is_void<Promise>{});
+    return ::co2::detail::stopTokenOfHandle(handle, std::is_void<Promise>{});
 }
 
 // ---- 继承：子协程的环境 token 取自等待它的协程 ----
@@ -63,13 +63,13 @@ auto inheritFromPromise(EnvStopToken& into, Promise& awaiting, int) noexcept
 
 template <class Promise>
 void inheritFromPromise(EnvStopToken& into, Promise& awaiting, long) noexcept {
-    into.own(stopTokenOfPromise(awaiting, 0));
+    into.own(::co2::detail::stopTokenOfPromise(awaiting, 0));
 }
 
 template <class Promise>
 void inheritFromHandle(EnvStopToken& into, coroutine_handle<Promise> const awaiting,
                        std::false_type) noexcept {
-    inheritFromPromise(into, awaiting.promise(), 0);
+    ::co2::detail::inheritFromPromise(into, awaiting.promise(), 0);
 }
 
 template <class Promise>
@@ -81,7 +81,16 @@ void inheritFromHandle(EnvStopToken& into, coroutine_handle<Promise>,
 template <class Promise>
 void inheritStopToken(EnvStopToken& into,
                       coroutine_handle<Promise> const awaiting) noexcept {
-    inheritFromHandle(into, awaiting, std::is_void<Promise>{});
+    ::co2::detail::inheritFromHandle(into, awaiting, std::is_void<Promise>{});
+}
+
+// 等待者的环境里有没有停止请求。等待者没有令牌（自定义 promise、类型擦除的句柄）时
+// 为假。取消点用它：stopIfRequested()。
+template <class Promise>
+bool stopRequestedOf(coroutine_handle<Promise> const awaiting) noexcept {
+    EnvStopToken token;
+    ::co2::detail::inheritStopToken(token, awaiting);
+    return token.stopRequested();
 }
 
 // co_await getStopToken() 的 awaiter：不挂起，返回 promise 持有的 token。

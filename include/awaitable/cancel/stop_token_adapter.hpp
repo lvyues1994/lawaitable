@@ -62,14 +62,16 @@ class stop_bridge {
         try {
             return ::new (memory) stop_bridge;
         } catch (...) {
-            recycling_deallocate(mem_tag::cancellation_signal, memory, sizeof(stop_bridge));
+            recycling_deallocate(mem_tag::cancellation_signal, memory, sizeof(stop_bridge),
+                                 alignof(stop_bridge));
             throw;
         }
     }
 
     static void destroy(stop_bridge* bridge) noexcept {
         bridge->~stop_bridge();
-        recycling_deallocate(mem_tag::cancellation_signal, bridge, sizeof(stop_bridge));
+        recycling_deallocate(mem_tag::cancellation_signal, bridge, sizeof(stop_bridge),
+                             alignof(stop_bridge));
     }
 
     void attach(cancellation_state& state) noexcept {

@@ -1,6 +1,15 @@
 // co2 v2 执行层：工作窃取线程池。
 
 #include <atomic>
+
+// 停止期间停车线程做出决定（退出或继续停车）的次数（codex2#8、codex3#4）。必须在包含
+// thread_pool.hpp 之前定义钩子；见 workSubmittedByARunningWorkerDuringShutdownStillRuns。
+namespace testhook {
+std::atomic<unsigned> stopDecisions{0U};
+} // namespace testhook
+#define CO2_DETAIL_THREAD_POOL_STOP_TEST_HOOK(exits)                                     \
+    (static_cast<void>(exits), ::testhook::stopDecisions.fetch_add(1U))
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -131,6 +140,7 @@ void scheduleOnMovesTheCoroutineToAWorkerThread() {
     CHECK(resumedOn != std::this_thread::get_id());
 }
 
+#if CO2_HAS_EXCEPTIONS
 auto failsOnWorker(co2::ThreadPool& pool) CO2_BEG(co2::Task<int>, (pool)) {
     CO2_AWAIT(co2::scheduleOn(pool));
     throw ExpectedError{};
@@ -148,6 +158,7 @@ void exceptionsFromWorkersReachSyncWait() {
     }
     CHECK(thrown);
 }
+#endif
 
 void injectedWorkIsSpreadAcrossWorkers() {
     co2::ThreadPool pool{4U};
@@ -441,7 +452,7 @@ auto blocksOnItsChild(co2::ThreadPool& pool, int v) CO2_BEG(co2::Task<int>, (poo
     CO2_AWAIT(co2::scheduleOn(pool));
     // 在工作线程上阻塞式 join：子 Task 排在本线程的本地队列里，只剩它一项，而本线程
     // 不会回来取——必须有另一个工作线程被叫醒并把它偷走。
-    CO2_RETURN(co2::spawn(pool, doubles(pool, v)).join());
+    CO2_RETURN(*co2::spawn(pool, doubles(pool, v)).join());
 }
 CO2_END
 
@@ -449,6 +460,71 @@ void aWorkerBlockedOnItsOwnQueuedWorkIsRescuedByAnother() {
     co2::ThreadPool pool{2U};
     for (auto round = 0; round != 200; ++round)
         CHECK(co2::spawn(pool, blocksOnItsChild(pool, round)).join() == round * 2);
+}
+
+// 析构期间仍在运行的工作线程向本池提交子任务并阻塞等它（codex#3）：其余线程不能
+// 先退出，否则子任务无人执行，析构永远等下去。看门狗超时即判定卡死。
+struct Watchdog {
+    explicit Watchdog(int const seconds)
+        : thread{[this, seconds] {
+              std::unique_lock<std::mutex> lock{mutex};
+              if (not changed.wait_for(lock, std::chrono::seconds{seconds},
+                                       [this] { return finished; })) {
+                  std::cerr << "watchdog: the pool hung during shutdown\n";
+                  std::_Exit(EXIT_FAILURE);
+              }
+          }} {}
+    Watchdog(Watchdog const&) = delete;
+    Watchdog& operator=(Watchdog const&) = delete;
+    ~Watchdog() {
+        {
+            std::lock_guard<std::mutex> lock{mutex};
+            finished = true;
+        }
+        changed.notify_all();
+        thread.join();
+    }
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool finished{};
+    std::thread thread;
+};
+
+auto shutdownChild() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
+CO2_END
+
+// 父任务一直等到另一个（空闲的）工作线程在停止请求下**做出决定**，才提交子任务。只有
+// 停车的线程会调用钩子，而本线程正在运行父任务，所以钩子一响，另一个线程已经决定了
+// 去留：修复前（5c7905f）它决定的是退出，子任务无人执行，看门狗报挂起；修复后它决定
+// 继续停车，被子任务叫醒。钩子只在决定时调用，不在"刚看到 stopping"时调用——那时
+// 旧实现的线程还会回去搜索一遍队列，若恰好在父任务提交之后，测试就会在旧实现上通过
+// （codex3#4）。不靠睡眠，也不受调度影响。
+auto submitsAndBlocksDuringShutdown(co2::ThreadPool& pool, std::atomic<int>& joined)
+    CO2_BEG(co2::Task<>, (pool, joined)) {
+    while (testhook::stopDecisions.load() == 0U) std::this_thread::yield();
+    {
+        auto handle = co2::spawn(pool, shutdownChild());
+        auto result = handle.join(); // 阻塞本工作线程，等同池的子任务
+        CHECK(result.has_value() && *result == 7);
+        joined.store(1);
+    }
+}
+CO2_END
+
+void workSubmittedByARunningWorkerDuringShutdownStillRuns() {
+    Watchdog watchdog{10};
+    std::atomic<int> joined{0};
+    testhook::stopDecisions.store(0U); // 前面测试的线程池停止时也调用过钩子
+    {
+        co2::ThreadPool pool{2U};
+        {
+            // 句柄立即丢弃：父任务在池里继续跑，析构负责等它。
+            auto handle =
+                co2::spawn(pool, submitsAndBlocksDuringShutdown(pool, joined));
+        }
+    } // ~ThreadPool：发出停止请求，钩子从此才可能被调用
+    CHECK(joined.load() == 1);
 }
 
 } // namespace
@@ -460,7 +536,9 @@ int main() {
     everyWorkerIsRecruitedForLocallyQueuedWork();
     aWorkerBlockedOnItsOwnQueuedWorkIsRescuedByAnother();
     scheduleOnMovesTheCoroutineToAWorkerThread();
+#if CO2_HAS_EXCEPTIONS
     exceptionsFromWorkersReachSyncWait();
+#endif
     injectedWorkIsSpreadAcrossWorkers();
     localWorkIsStolenByIdleWorkers();
     localQueueOverflowSpillsToTheGlobalQueue();
@@ -469,5 +547,6 @@ int main() {
     schedulingFromAnotherPoolsWorkerGoesThroughTheGlobalQueue();
     reschedulingOnAWorkerYieldsToEarlierLocalWork();
     manyConcurrentHoppersFinishWithoutLosingWakeups();
+    workSubmittedByARunningWorkerDuringShutdownStillRuns();
     return 0;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -11,11 +12,17 @@
 namespace aw {
 namespace detail {
 
+struct cancellation_memory {
+    void* ptr{nullptr};
+    std::size_t size{0U};
+    std::size_t align{alignof(std::max_align_t)};
+};
+
 class cancellation_handler_base {
   public:
     virtual void call(cancellation_type type) = 0;
-    // 析构自身，返回所占内存（地址与分配时的大小），由调用方决定复用还是归还。
-    virtual std::pair<void*, std::size_t> destroy() noexcept = 0;
+    // 析构自身，返回所占内存（地址、大小与对齐），由调用方决定复用还是归还。
+    virtual cancellation_memory destroy() noexcept = 0;
 
   protected:
     virtual ~cancellation_handler_base() = default;
@@ -24,13 +31,13 @@ class cancellation_handler_base {
 template <class Handler> class cancellation_handler final : public cancellation_handler_base {
   public:
     template <class... Args>
-    explicit cancellation_handler(std::size_t size, Args&&... args)
-        : handler_(std::forward<Args>(args)...), size_{size} {}
+    explicit cancellation_handler(std::size_t size, std::size_t align, Args&&... args)
+        : handler_(std::forward<Args>(args)...), size_{size}, align_{align} {}
 
     void call(cancellation_type type) override { handler_(type); }
 
-    std::pair<void*, std::size_t> destroy() noexcept override {
-        std::pair<void*, std::size_t> const memory{this, size_};
+    cancellation_memory destroy() noexcept override {
+        cancellation_memory const memory{this, size_, align_};
         this->~cancellation_handler();
         return memory;
     }
@@ -42,6 +49,7 @@ template <class Handler> class cancellation_handler final : public cancellation_
 
     Handler handler_;
     std::size_t size_;
+    std::size_t align_;
 };
 
 } // namespace detail
@@ -55,9 +63,9 @@ class cancellation_signal {
     cancellation_signal& operator=(cancellation_signal const&) = delete;
     ~cancellation_signal() {
         if (handler_ != nullptr) {
-            std::pair<void*, std::size_t> const memory = handler_->destroy();
-            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.first,
-                                         memory.second);
+            detail::cancellation_memory const memory = handler_->destroy();
+            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.ptr,
+                                         memory.size, memory.align);
         }
     }
 
@@ -77,14 +85,15 @@ class cancellation_slot {
 
     template <class H, class... Args> H& emplace(Args&&... args) {
         using handler_type = detail::cancellation_handler<H>;
-        std::pair<void*, std::size_t> const memory =
+        detail::cancellation_memory const memory =
             prepare_memory(sizeof(handler_type), alignof(handler_type));
         handler_type* handler = nullptr;
         try {
-            handler = ::new (memory.first) handler_type(memory.second, std::forward<Args>(args)...);
+            handler = ::new (memory.ptr)
+                handler_type(memory.size, memory.align, std::forward<Args>(args)...);
         } catch (...) {
-            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.first,
-                                         memory.second);
+            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.ptr,
+                                         memory.size, memory.align);
             throw;
         }
         *handler_ = handler;
@@ -97,10 +106,10 @@ class cancellation_slot {
 
     void clear() {
         if (handler_ != nullptr && *handler_ != nullptr) {
-            std::pair<void*, std::size_t> const memory = (*handler_)->destroy();
+            detail::cancellation_memory const memory = (*handler_)->destroy();
             *handler_ = nullptr;
-            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.first,
-                                         memory.second);
+            detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.ptr,
+                                         memory.size, memory.align);
         }
     }
 
@@ -119,21 +128,24 @@ class cancellation_slot {
     explicit cancellation_slot(detail::cancellation_handler_base** handler) noexcept
         : handler_{handler} {}
 
-    // 旧处理器的块够大、对齐合适就复用（asio cancellation_signal.hpp:150-198）。
-    std::pair<void*, std::size_t> prepare_memory(std::size_t size, std::size_t align) {
-        std::pair<void*, std::size_t> memory{nullptr, 0U};
+    // 旧处理器的块够大、对齐合适（且同属普通对齐或兼容的超对齐）就复用（asio cancellation_signal.hpp:150-198）。
+    detail::cancellation_memory prepare_memory(std::size_t size, std::size_t align) {
+        detail::cancellation_memory memory{};
         if (*handler_ != nullptr) {
             memory = (*handler_)->destroy();
             *handler_ = nullptr;
         }
-        if (memory.first == nullptr || size > memory.second ||
-            reinterpret_cast<std::size_t>(memory.first) % align != 0U) {
-            if (memory.first != nullptr)
-                detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.first,
-                                             memory.second);
-            memory.first =
+        bool const old_over = memory.align > alignof(std::max_align_t);
+        bool const req_over = align > alignof(std::max_align_t);
+        if (memory.ptr == nullptr || old_over != req_over || size > memory.size ||
+            (reinterpret_cast<std::uintptr_t>(memory.ptr) & (align - 1U)) != 0U) {
+            if (memory.ptr != nullptr)
+                detail::recycling_deallocate(detail::mem_tag::cancellation_signal, memory.ptr,
+                                             memory.size, memory.align);
+            memory.ptr =
                 detail::recycling_allocate(detail::mem_tag::cancellation_signal, size, align);
-            memory.second = size;
+            memory.size = size;
+            memory.align = align;
         }
         return memory;
     }

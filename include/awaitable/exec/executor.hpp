@@ -50,4 +50,18 @@ struct is_executor<T, decltype(static_cast<void>(std::declval<T const&>().contex
                                static_cast<void>(std::declval<T const&>().running_in_this_thread()))>
     : std::true_type {};
 
+class thread_pool;
+
+namespace detail {
+
+// §6.2 第 7 条 / §11：取消信号与取消状态不是线程安全的，dispatch 到 executor 后必须与协程恢复串行。
+// manual_executor、strand 与单线程 thread_pool 满足该要求；多线程 thread_pool 须包一层 strand。
+template <class Executor> constexpr bool executor_serializes_execution(Executor const&) noexcept {
+    return true;
+}
+
+inline bool executor_serializes_execution(basic_executor<thread_pool> const& ex) noexcept;
+
+} // namespace detail
+
 } // namespace aw

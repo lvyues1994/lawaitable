@@ -156,7 +156,7 @@ auto manyCommasWithAllocator()
 CO2_END
 
 void macroArgumentsMayContainManyTopLevelCommas() {
-    auto const values = co2::syncWait(manyCommas());
+    auto const values = *co2::syncWait(manyCommas());
     for (auto index = std::size_t{}; index != values.size(); ++index)
         CHECK(values[index] == static_cast<int>(index) + 1);
     CHECK(co2::syncWait(manyCommasWithAllocator()) == 1 + 3 + 5 + 7 + 9 + 12);
@@ -206,6 +206,7 @@ void unstartedGeneratorReleasesItsParameters() {
     CHECK(counters.alive() == 0);
 }
 
+#if CO2_HAS_EXCEPTIONS
 auto throwsBeforeFirstYield() CO2_BEG(co2::Generator<int>, ()) {
     throw ExpectedError{};
     CO2_YIELD(0);
@@ -243,6 +244,7 @@ void nestedGeneratorThrowingBeforeItsFirstYieldPropagates() {
     CHECK(thrown);
     CHECK(it == generator.end());
 }
+#endif
 
 auto stringsByConstRef(std::vector<std::string> const& items)
     CO2_BEG((co2::Generator<std::string const&, std::string>), (items),
@@ -515,16 +517,198 @@ void spawnedTasksMaySpawnAndAwaitOnTheSamePool() {
     CHECK(co2::spawn(pool, outer(pool, 1)).join() == 6);
 }
 
+// await_resume() 返回引用的 awaiter：结果按值（decay 之后）交给根。
+struct ReturnsAReference {
+    int value{42};
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(co2::coroutine_handle<>) const noexcept {}
+    int const& await_resume() const noexcept { return value; }
+};
+
+auto returnsSeven() CO2_BEG(co2::Task<int>, ()) { CO2_RETURN(7); }
+CO2_END
+
+void syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables() {
+    CHECK(co2::syncWait(ReturnsAReference{}) == 42);
+
+    ReturnsAReference const named{};
+    CHECK(co2::syncWait(named) == 42);
+
+    // 左值的 move-only awaitable：等待的是它本身，不拷贝。
+    co2::ManualExecutor executor;
+    auto handle = co2::spawn(executor, returnsSeven());
+    CHECK(executor.run() == 1U);
+    auto const seven = co2::syncWait(handle);
+    CHECK(seven.has_value() && *seven == 7);
+}
+
+auto returnsABracedPair() CO2_BEG((co2::Task<std::pair<int, int>>), ()) {
+    CO2_RETURN({1, 2});
+}
+CO2_END
+
+void aTaskMayReturnABracedInitializerList() {
+    auto const pair = co2::syncWait(returnsABracedPair());
+    CHECK(pair.has_value());
+    CHECK(pair->first == 1 && pair->second == 2);
+}
+
+// next() 挂起期间移动 AsyncGenerator（新旧对象都活着，codex#11）：NextAwaiter 记的是
+// 生产者帧，不是包装对象的地址，恢复后照样取得到结果；之后从新对象继续消费。
+co2::coroutine_handle<> parkedProducer;
+
+struct ParkProducer {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(co2::coroutine_handle<> const producer) const noexcept {
+        parkedProducer = producer;
+    }
+    void await_resume() const noexcept {}
+};
+
+auto parksBeforeEachYield() CO2_BEG(co2::AsyncGenerator<int>, ()) {
+    CO2_AWAIT(ParkProducer{});
+    CO2_YIELD(42);
+    CO2_AWAIT(ParkProducer{});
+    CO2_YIELD(43);
+}
+CO2_END
+
+// 只问 next()，不读 value()：stream 引用的那个包装对象在挂起期间会被移走。
+auto advanceOnce(co2::AsyncGenerator<int>& stream)
+    CO2_BEG(co2::Task<bool>, (stream), bool has{};) {
+    CO2_AWAIT_SET(has, stream.next());
+    CO2_RETURN(has);
+}
+CO2_END
+
+void asyncGeneratorMayBeMovedWhileNextIsSuspended() {
+    auto original = parksBeforeEachYield();
+    auto first = advanceOnce(original);
+    co2::detail::TaskAccess::start(first, co2::noop_coroutine()); // next() 挂起，生产者停车
+    CHECK(parkedProducer && not co2::detail::TaskAccess::isDone(first));
+    auto moved = std::move(original); // 两个包装对象都活着
+    auto const producer = std::exchange(parkedProducer, co2::coroutine_handle<>{});
+    producer.resume(); // 生产者 yield 42，消费者恢复
+    CHECK(co2::detail::TaskAccess::isDone(first));
+    CHECK(co2::detail::TaskAccess::takeResult(first));
+    CHECK(not original && moved.value() == 42);
+
+    auto second = advanceOnce(moved);
+    co2::detail::TaskAccess::start(second, co2::noop_coroutine());
+    std::exchange(parkedProducer, co2::coroutine_handle<>{}).resume();
+    CHECK(co2::detail::TaskAccess::takeResult(second));
+    CHECK(moved.value() == 43);
+}
+
+// Generator 迭代器解引用的 noexcept（codex#13）：reference 是值类型时解引用要复制，复制
+// 可能抛出就不能是 noexcept（否则抛出直接 std::terminate）；reference 是引用时不复制。
+struct CopyMayThrow {
+    explicit CopyMayThrow(int value_) noexcept : value{value_} {}
+    CopyMayThrow(CopyMayThrow const& other) : value{other.value} {
+#if CO2_HAS_EXCEPTIONS
+        if (value == 2) throw ExpectedError{};
+#endif
+    }
+    CopyMayThrow(CopyMayThrow&& other) noexcept : value{other.value} {}
+    CopyMayThrow& operator=(CopyMayThrow const&) = delete;
+    CopyMayThrow& operator=(CopyMayThrow&&) = delete;
+    ~CopyMayThrow() = default;
+
+    int value;
+};
+
+template <class G> constexpr bool derefIsNoexcept() {
+    return noexcept(*std::declval<typename G::iterator const&>());
+}
+
+static_assert(not derefIsNoexcept<co2::Generator<CopyMayThrow, CopyMayThrow>>(),
+              "dereferencing copies a value whose copy may throw");
+static_assert(derefIsNoexcept<co2::Generator<int, int>>(), "copying an int cannot throw");
+static_assert(derefIsNoexcept<co2::Generator<CopyMayThrow>>(),
+              "an rvalue-reference reference is not a copy");
+static_assert(derefIsNoexcept<co2::Generator<CopyMayThrow const&>>(),
+              "an lvalue-reference reference is not a copy");
+
+auto copiesThatMayThrow() CO2_BEG((co2::Generator<CopyMayThrow, CopyMayThrow>), ()) {
+    CO2_YIELD(CopyMayThrow{1});
+    CO2_YIELD(CopyMayThrow{2});
+}
+CO2_END
+
+void generatorDereferenceMayThrowWhenItCopies() {
+    std::vector<int> seen;
+#if CO2_HAS_EXCEPTIONS
+    auto caught = false;
+    try {
+        for (auto const element : copiesThatMayThrow())
+            seen.push_back(element.value);
+    } catch (ExpectedError const&) {
+        caught = true; // 解引用的复制抛出，异常正常传出循环，而不是 std::terminate
+    }
+    CHECK(caught);
+    CHECK(seen == std::vector<int>{1});
+#else
+    for (auto const element : copiesThatMayThrow())
+        seen.push_back(element.value);
+    CHECK((seen == std::vector<int>{1, 2}));
+#endif
+}
+
+#if CO2_HAS_EXCEPTIONS
+// CO2_RETURN 写入返回值之后，栈局部的析构抛出（codex2#5）：Task 以错误结束，已经
+// 构造的返回值也要析构，不能被错误直接覆盖。
+int countedAlive = 0;
+
+struct Counted {
+    Counted() noexcept { ++countedAlive; }
+    Counted(Counted const&) noexcept { ++countedAlive; }
+    Counted(Counted&&) noexcept { ++countedAlive; }
+    Counted& operator=(Counted const&) = delete;
+    ~Counted() { --countedAlive; }
+};
+
+struct ThrowsWhenDestroyed {
+    ThrowsWhenDestroyed() = default;
+    ThrowsWhenDestroyed(ThrowsWhenDestroyed const&) = delete;
+    ThrowsWhenDestroyed& operator=(ThrowsWhenDestroyed const&) = delete;
+    ~ThrowsWhenDestroyed() noexcept(false) { throw ExpectedError{}; }
+};
+
+auto returnsThenALocalThrows() CO2_BEG(co2::Task<Counted>, ()) {
+    {
+        ThrowsWhenDestroyed const local{};
+        static_cast<void>(local);
+        CO2_RETURN(Counted{});
+    }
+}
+CO2_END
+
+void aReturnValueOverriddenByAnExceptionIsDestroyed() {
+    auto caught = false;
+    try {
+        co2::syncWait(returnsThenALocalThrows());
+    } catch (ExpectedError const&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(countedAlive == 0);
+}
+#endif
+
 } // namespace
 
 int main() {
+    aTaskMayReturnABracedInitializerList();
     awaitAsAcceptsExpressionsWithLambdas();
+    syncWaitAcceptsReferenceResultsAndLvalueMoveOnlyAwaitables();
     awaitAsChoosesBetweenInPlaceAndACopy();
     macroArgumentsMayContainManyTopLevelCommas();
     largeAwaitersFallBackToTheHeapTransparently();
     unstartedGeneratorReleasesItsParameters();
+#if CO2_HAS_EXCEPTIONS
     generatorThrowingBeforeTheFirstYieldThrowsFromBegin();
     nestedGeneratorThrowingBeforeItsFirstYieldPropagates();
+#endif
     explicitValueTypeCopiesOnlyWhenTheConsumerAsks();
     constRvaluesYieldedByConstReferenceAreKeptAlive();
     asyncGeneratorConsumerFollowsTheProducerAcrossThreads();
@@ -535,5 +719,10 @@ int main() {
     defaultThreadCountFollowsHardwareConcurrency();
     manyExternalThreadsSubmitConcurrently();
     spawnedTasksMaySpawnAndAwaitOnTheSamePool();
+    asyncGeneratorMayBeMovedWhileNextIsSuspended();
+    generatorDereferenceMayThrowWhenItCopies();
+#if CO2_HAS_EXCEPTIONS
+    aReturnValueOverriddenByAnExceptionIsDestroyed();
+#endif
     return 0;
 }

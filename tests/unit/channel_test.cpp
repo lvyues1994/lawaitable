@@ -566,6 +566,257 @@ void strand_affinity() {
     AW_CHECK(wrong.load() == 0);
 }
 
+// F-04 / F-28 回归：T 的移动构造抛出时不留下空值僵尸节点、不泄漏或丢失对端等待者。
+struct boom_move {
+    static int countdown;
+    int v{0};
+    boom_move() = default;
+    explicit boom_move(int x) : v{x} {}
+    boom_move(boom_move const&) = default;
+    boom_move(boom_move&& o) : v{o.v} {
+        if (--countdown == 0) throw std::runtime_error{"boom move"};
+    }
+    boom_move& operator=(boom_move&&) = default;
+};
+int boom_move::countdown = -1;
+
+void throwing_move_preserves_queue_invariants() {
+    using boom_channel = aw::channel<boom_move, ex_t>;
+
+    // 1. F-04：满队列 async_send 在任意移动步抛出时，不向 senders_ 挂入空值节点
+    for (int k = 1; k <= 5; ++k) {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 1U, aw::channel_policy::block};
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{10}));
+
+        bool send_cb = false;
+        boom_move src{20};
+        boom_move::countdown = k;
+        bool caught = false;
+        try {
+            ch.async_send(std::move(src), [&](std::error_code) { send_cb = true; });
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        boom_move::countdown = -1;
+        auto r1 = ch.try_receive();
+        AW_CHECK(r1.has_value() && r1->v == 10);
+        if (caught) {
+            auto r2 = ch.try_receive();
+            ctx.run();
+            AW_CHECK(!r2.has_value() && !send_cb);
+        } else {
+            ctx.run();
+            auto r2 = ch.try_receive();
+            AW_CHECK(r2.has_value() && r2->v == 20 && send_cb);
+        }
+    }
+
+    // 2. F-28a：直接交付给等待接收方时移动抛出，接收方保持在队列中不泄漏、不挂死
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 0U, aw::channel_policy::block};
+        int got = -1;
+        ch.async_receive([&](std::error_code ec, boom_move m) {
+            AW_CHECK(!ec);
+            got = m.v;
+        });
+
+        boom_move bad{99};
+        boom_move::countdown = 1; // 落在 send_locked 的 r->value.emplace
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_send(std::move(bad)));
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught);
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{42}));
+        ctx.run();
+        AW_CHECK(got == 42);
+    }
+
+    // 3. F-28b：容量 0 rendezvous 取值移动抛出，等待发送方保持入队并可被下次成功取走
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 0U, aw::channel_policy::block};
+        boom_move::countdown = -1;
+        bool sent = false;
+        ch.async_send(boom_move{77}, [&](std::error_code ec) {
+            AW_CHECK(!ec);
+            sent = true;
+        });
+
+        boom_move::countdown = 1; // 落在 take_locked 的 out.emplace(std::move(*s->value))
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_receive());
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught && !sent);
+        boom_move::countdown = -1;
+        auto ok = ch.try_receive();
+        ctx.run();
+        AW_CHECK(ok.has_value() && ok->v == 77 && sent);
+    }
+
+    // 4. Red #1：缓冲补位（take_locked refill）移动抛出时，后续发送不得插队越过已在等的发送方（保持 FIFO）
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 1U, aw::channel_policy::block};
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{1}));
+        bool s2_done = false, s3_done = false;
+        ch.async_send(boom_move{2}, [&](std::error_code ec) {
+            AW_CHECK(!ec);
+            s2_done = true;
+        });
+
+        boom_move::countdown = 2; // move #1 取出 1，move #2 补位 2 时抛出
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_receive());
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught && !s2_done);
+        boom_move::countdown = -1;
+
+        // 此时 senders_ 非空，新的 try_send 绝不能插队写进空出的槽位
+        AW_CHECK(!ch.try_send(boom_move{999}));
+        ch.async_send(boom_move{3}, [&](std::error_code ec) {
+            AW_CHECK(!ec);
+            s3_done = true;
+        });
+
+        auto got2 = ch.try_receive();
+        ctx.run();
+        AW_CHECK(got2.has_value() && got2->v == 2 && s2_done);
+        auto got3 = ch.try_receive();
+        ctx.run();
+        AW_CHECK(got3.has_value() && got3->v == 3 && s3_done);
+    }
+
+    // 5. Red #3：drop_oldest 在 push_back 移动抛出时，已弹出的旧元素仍一致计入 dropped() 与 drop 回调
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 1U, aw::channel_policy::drop_oldest};
+        int dropped_seen = -1;
+        ch.set_drop_handler([&](boom_move&& m) { dropped_seen = m.v; });
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{55}));
+
+        boom_move incoming{66};
+        boom_move::countdown = 2; // emplace(discarded) 成功，push_back 抛出
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_send(std::move(incoming)));
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught);
+        boom_move::countdown = -1;
+        AW_CHECK(ch.dropped() == 1U && dropped_seen == 55);
+    }
+
+    // 6. drop_oldest 在构造 discarded 时移动抛出：旧元素保留在缓冲中，不计数也不回调
+    {
+        aw::manual_executor ctx;
+        boom_channel ch{ctx, 1U, aw::channel_policy::drop_oldest};
+        int dropped_seen = -1;
+        ch.set_drop_handler([&](boom_move&& m) { dropped_seen = m.v; });
+        boom_move::countdown = -1;
+        AW_CHECK(ch.try_send(boom_move{55}));
+
+        boom_move incoming{66};
+        boom_move::countdown = 1; // emplace(discarded) 抛出
+        bool caught = false;
+        try {
+            static_cast<void>(ch.try_send(std::move(incoming)));
+        } catch (std::runtime_error const&) {
+            caught = true;
+        }
+        AW_CHECK(caught);
+        boom_move::countdown = -1;
+        AW_CHECK(ch.dropped() == 0U && dropped_seen == -1 && ch.size() == 1U);
+        auto got = ch.try_receive();
+        AW_CHECK(got.has_value() && got->v == 55);
+    }
+}
+
+// F-05 回归：锁外查询关联取消 slot 与替换旧 slot 处理器，重入查询 channel 不死锁。
+struct reentrant_slot_handler {
+    int_channel* ch;
+    aw::cancellation_slot slot;
+    std::size_t* observed_size;
+    aw::cancellation_slot get_cancellation_slot() const {
+        *observed_size = ch->size();
+        return slot;
+    }
+    void operator()(std::error_code) const {}
+};
+
+struct prev_slot_guard {
+    int_channel* ch;
+    bool* queried;
+    prev_slot_guard(int_channel* c, bool* q) noexcept : ch{c}, queried{q} {}
+    prev_slot_guard(prev_slot_guard const&) = default;
+    ~prev_slot_guard() { *queried = ch->is_open(); }
+    void operator()(aw::cancellation_type) const {}
+};
+
+void slot_queries_and_replacement_do_not_deadlock() {
+    aw::manual_executor ctx;
+    int_channel ch{ctx, 0U, aw::channel_policy::block};
+    aw::cancellation_signal sig;
+    bool prev_queried = false;
+    std::size_t seen_size = 999U;
+    sig.slot().emplace<prev_slot_guard>(&ch, &prev_queried);
+    ch.async_send(5, reentrant_slot_handler{&ch, sig.slot(), &seen_size});
+    AW_CHECK(prev_queried && seen_size == 0U);
+    ch.close();
+    ctx.run();
+}
+
+// F-11 回归：C++14/17/20 下超对齐元素（alignas(64)）在缓冲路径与等待节点路径均严格按 64B 对齐。
+struct alignas(64) aligned64_msg {
+    int seq{0};
+    unsigned char payload[60]{};
+};
+
+void over_aligned_channel_buffered_and_queued() {
+    aw::manual_executor ctx;
+    // 先分配小块扰动堆偏移，检验环形缓冲在 C++14 下仍满足 64B 对齐
+    void* perturb = ::operator new(16U);
+    {
+        aw::channel<aligned64_msg, ex_t> buffered{ctx, 3U};
+        AW_CHECK(buffered.try_send(aligned64_msg{11}));
+        AW_CHECK(buffered.try_send(aligned64_msg{22}));
+        auto a = buffered.try_receive();
+        auto b = buffered.try_receive();
+        AW_CHECK(a && b && a->seq == 11 && b->seq == 22);
+    }
+    {
+        aw::channel<aligned64_msg, ex_t> unbuffered{ctx, 0U};
+        int recv_seq = 0;
+        bool sent = false;
+        unbuffered.async_send(aligned64_msg{99}, [&](std::error_code ec) {
+            AW_CHECK(!ec);
+            sent = true;
+        });
+        unbuffered.async_receive([&](std::error_code ec, aligned64_msg m) {
+            AW_CHECK(!ec);
+            recv_seq = m.seq;
+        });
+        ctx.run();
+        AW_CHECK(sent && recv_seq == 99);
+    }
+    ::operator delete(perturb);
+}
+
 } // namespace
 
 int main() {
@@ -597,5 +848,8 @@ int main() {
     use_future_token();
     destroy_with_pending_operations();
     strand_affinity();
+    throwing_move_preserves_queue_invariants();
+    slot_queries_and_replacement_do_not_deadlock();
+    over_aligned_channel_buffered_and_queued();
     return 0;
 }

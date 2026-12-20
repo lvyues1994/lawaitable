@@ -6,6 +6,7 @@
 #include "awaitable/async_result.hpp"
 #include "awaitable/awaitable.hpp"
 #include "awaitable/impl/async_op_awaiter.hpp"
+#include "awaitable/impl/config.hpp"
 
 namespace aw {
 
@@ -13,7 +14,7 @@ namespace aw {
 template <class Executor = void> struct use_awaitable_t {
     constexpr use_awaitable_t() noexcept = default;
 };
-constexpr use_awaitable_t<> use_awaitable{};
+AW_DEFINE_TAG_OBJECT(use_awaitable_t<>, use_awaitable);
 
 template <class Executor, class... Ts> struct async_result<use_awaitable_t<Executor>, void(Ts...)> {
     template <class Initiation, class RawToken, class... Args>

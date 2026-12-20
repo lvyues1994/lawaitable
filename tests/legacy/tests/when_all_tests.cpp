@@ -135,7 +135,7 @@ void resultTypesConcatenateValueChannels() {
 void readyChildrenCompleteWithoutSuspending() {
     std::atomic<int> counter{0};
     auto const results =
-        co2::syncWait(co2::whenAll(value(1), nothing(counter), text("x")));
+        *co2::syncWait(co2::whenAll(value(1), nothing(counter), text("x")));
     CHECK(std::get<0>(results) == 1);
     CHECK(std::get<1>(results) == "x");
     CHECK(counter.load() == 1);
@@ -146,20 +146,20 @@ void readyChildrenCompleteWithoutSuspending() {
 }
 
 void moveOnlyResultsFlowThroughTupleAndVector() {
-    auto tuple = co2::syncWait(co2::whenAll(unique(1), unique(2)));
+    auto tuple = *co2::syncWait(co2::whenAll(unique(1), unique(2)));
     CHECK(*std::get<0>(tuple) == 1 && *std::get<1>(tuple) == 2);
 
     std::vector<co2::Task<std::unique_ptr<int>>> tasks;
     for (int i = 0; i < 5; ++i)
         tasks.push_back(unique(i));
-    auto values = co2::syncWait(co2::whenAll(std::move(tasks)));
+    auto values = *co2::syncWait(co2::whenAll(std::move(tasks)));
     CHECK(values.size() == 5U);
     for (int i = 0; i < 5; ++i)
         CHECK(*values[static_cast<std::size_t>(i)] == i);
 }
 
 void emptyVectorCompletesImmediately() {
-    auto values = co2::syncWait(co2::whenAll(std::vector<co2::Task<int>>{}));
+    auto values = *co2::syncWait(co2::whenAll(std::vector<co2::Task<int>>{}));
     CHECK(values.empty());
     co2::syncWait(co2::whenAll(std::vector<co2::Task<>>{}));
 }
@@ -235,7 +235,7 @@ void childrenRunConcurrentlyOnAThreadPool() {
     std::vector<co2::Task<int>> tasks;
     for (int i = 0; i < 8; ++i)
         tasks.push_back(slowOnPool(pool, concurrency, i));
-    auto const values = co2::syncWait(co2::whenAll(std::move(tasks)));
+    auto const values = *co2::syncWait(co2::whenAll(std::move(tasks)));
     CHECK(values.size() == 8U);
     for (int i = 0; i < 8; ++i)
         CHECK(values[static_cast<std::size_t>(i)] == i);
@@ -246,6 +246,7 @@ void childrenRunConcurrentlyOnAThreadPool() {
 // ---------------------------------------------------------------------------
 // 异常与停止传播
 
+#if CO2_HAS_EXCEPTIONS
 auto failsAfterGate(ManualEvent& gate, int which)
     CO2_BEG(co2::Task<int>, (gate, which)) {
     CO2_AWAIT(gate.wait());
@@ -298,6 +299,7 @@ void firstFailureInTimeIsRethrownAfterEveryChildFinishes() {
     whenAllTask = co2::Task<std::tuple<int, int, int>>{};
     CHECK(destroyed.load() == 1);
 }
+#endif
 
 auto observesStop(ManualEvent& gate, bool& sawStop)
     CO2_BEG(co2::Task<>, (gate, sawStop), co2::stop_token token;) {
@@ -346,10 +348,6 @@ struct CancellableApi {
     std::function<void(bool)> handler;
 };
 
-struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error{"cancelled"} {}
-};
-
 auto cancelsSynchronously(CancellableApi& api)
     CO2_BEG(co2::Task<int>, (api), int got{};) {
     CO2_AWAIT_AS_SET(
@@ -361,7 +359,7 @@ auto cancelsSynchronously(CancellableApi& api)
             api.handler = [done, guard](bool const cancelled) mutable {
                 guard.reset();
                 if (cancelled)
-                    done.setException(std::make_exception_ptr(Cancelled{}));
+                    done.setStopped();
                 else
                     done(1);
             };
@@ -393,15 +391,11 @@ void parentStopMayTearDownTheWhenAllFromInsideItsForwardingCallback() {
 
     CHECK(parent.request_stop());
     CHECK(co2::detail::TaskAccess::isDone(task));
-    bool thrown = false;
-    try {
-        co2::detail::TaskAccess::takeResult(task);
-    } catch (Cancelled const&) {
-        thrown = true;
-    }
-    CHECK(thrown);
+    // 两个 child 都以已停止完成，whenAll 与等待它的 Task 也就以已停止结束。
+    CHECK(co2::detail::TaskAccess::stateOf(task) == co2::detail::TaskState::stopped);
 }
 
+#if CO2_HAS_EXCEPTIONS
 auto failsImmediately(int which) CO2_BEG(co2::Task<int>, (which)) {
     throw ExpectedError{which};
     CO2_RETURN(0);
@@ -446,6 +440,7 @@ void vectorFailureRethrowsTheFirstInTime() {
     }
     CHECK(thrown);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // 嵌套与规模
@@ -477,7 +472,7 @@ void nestedWhenAllOverManyChildrenOnAPool() {
         }
         groups.push_back(sumOf(std::move(tasks)));
     }
-    auto const sums = co2::syncWait(co2::whenAll(std::move(groups)));
+    auto const sums = *co2::syncWait(co2::whenAll(std::move(groups)));
     long long total = 0;
     for (auto const s : sums)
         total += s;
@@ -499,11 +494,26 @@ void whenAllWorksInsideASpawnedTask() {
 void repeatedWhenAllDoesNotLeakOrCorrupt() {
     co2::ThreadPool pool{2U};
     for (int round = 0; round < 200; ++round) {
-        auto const results = co2::syncWait(co2::whenAll(
+        auto const results = *co2::syncWait(co2::whenAll(
             hopAndValue(pool, round), hopAndValue(pool, -round), value(1)));
         CHECK(std::get<0>(results) + std::get<1>(results) == 0);
         CHECK(std::get<2>(results) == 1);
     }
+}
+
+// 启动前移动元组形式的 whenAll（codex#5）：移动只转移 tasks 与 state，不读从未写过的
+// children；被移走的对象和最终被等待的对象都要正常析构、结果完整。
+void tupleWhenAllMovedBeforeStartCollectsEveryResult() {
+    using Awaitable = decltype(co2::whenAll(value(1), text("")));
+    static_assert(std::is_nothrow_move_constructible<Awaitable>::value,
+                  "moving a not-yet-started whenAll cannot throw");
+    auto first = co2::whenAll(value(1), text("a"), unique(3));
+    auto second = std::move(first);
+    auto third = std::move(second);
+    auto results = *co2::syncWait(std::move(third));
+    CHECK(std::get<0>(results) == 1);
+    CHECK(std::get<1>(results) == "a");
+    CHECK(std::get<2>(results) != nullptr && *std::get<2>(results) == 3);
 }
 
 } // namespace
@@ -515,14 +525,19 @@ int main() {
     emptyVectorCompletesImmediately();
     childrenStartInOrderAndCompleteInAnyOrder();
     childrenRunConcurrentlyOnAThreadPool();
+#if CO2_HAS_EXCEPTIONS
     firstFailureInTimeIsRethrownAfterEveryChildFinishes();
+#endif
     parentStopRequestReachesEveryChild();
     alreadyStoppedParentStartsChildrenStopped();
     parentStopMayTearDownTheWhenAllFromInsideItsForwardingCallback();
+#if CO2_HAS_EXCEPTIONS
     synchronousFailureStillWaitsForSiblingsAndRethrows();
     vectorFailureRethrowsTheFirstInTime();
+#endif
     nestedWhenAllOverManyChildrenOnAPool();
     whenAllWorksInsideASpawnedTask();
     repeatedWhenAllDoesNotLeakOrCorrupt();
+    tupleWhenAllMovedBeforeStartCollectsEveryResult();
     return 0;
 }

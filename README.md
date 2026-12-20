@@ -11,6 +11,28 @@ co_spawn 与完成 token、`||` / `&&`、有界 channel，并保留 async_genera
 - 设计规格：[docs/superpowers/specs/2026-11-12-awaitable-design.md](docs/superpowers/specs/2026-11-12-awaitable-design.md)
 - channel 增补规格：[docs/superpowers/specs/2026-11-13-channel-design.md](docs/superpowers/specs/2026-11-13-channel-design.md)
 
+## 内嵌 coro
+
+本次同步到 [coro `fe59e19`](https://github.com/lvyues1994/coro/commit/fe59e19304cca91740f55cd48e44ebcbfae7a639)。
+`include/awaitable/core` 的恢复点支持 `co2::Completion` 的值、错误和已停止三种结果，可通过
+`co2::Error` 按值传递错误。上游的 `Task`、`asResult`、`syncWait` 等组件仅用于测试和基准。
+`aw` 层仍需开启异常，保留原有的异常交付、取消行为和 `aw::sync_wait` 返回类型。
+
+上游已修复初始挂起失败时的重复销毁。当前只保留[补丁 02](tools/coro-patches/02-d9-ill-formed-accepted/fix.patch)，
+在编译期拒绝可能抛出的最终挂起、同时声明两种返回入口、只提供带协程参数的分配函数，
+以及同一拼写的成员和非成员等待运算符同时可用的情况。原补丁 03 的同步优化仍保留在 `aw` 层。
+
+导入脚本和 CI 共用 [上游提交号](tools/coro-commit.txt)。将 `CORO_REPO` 指向含该提交的本地 coro 仓库，
+运行 `tools/verify-core-verbatim.sh` 校验。更新时运行 `tools/import-core.sh` 重新生成核心、测试夹具和上游测试。
+
+单独验证 coro 的禁异常构建（GCC 或 Clang，使用 `-fno-exceptions -fno-rtti`）：
+
+```sh
+cmake --preset debug -B build/coro-no-exceptions -DCO2_TEST_NO_EXCEPTIONS=ON
+cmake --build build/coro-no-exceptions --target tests/legacy/all
+ctest --test-dir build/coro-no-exceptions/tests/legacy --no-tests=error --output-on-failure
+```
+
 ## channel（有界队列，生产快、消费慢时用）
 
 `async_generator` 是拉式的（消费者拉一次，生产者走一步），背压天然但没有缓冲；真实数据源（相机、解码器、网络）
@@ -58,7 +80,7 @@ CO2_END
 
 | 平台 | 工具链 | 状态 |
 | --- | --- | --- |
-| Linux x86_64 | GCC 14、Clang 18/20（libstdc++ / libc++） | CI 全矩阵：Debug / Release / ASan+UBSan / TSan × C++14/17/20 |
+| Linux x86_64 | GCC 14、Clang 18（libstdc++ / libc++） | CI 矩阵：libstdc++ Debug / Release / ASan+UBSan / TSan × C++14/17/20；libc++ Debug / Release / ASan+UBSan × C++14/17/20（Clang 20 + 插桩 libc++ 本地矩阵验证） |
 | Android arm64-v8a / x86_64 | NDK r25c（Clang 14 + libc++，`android-24` 起） | 库与全部测试交叉编译通过（C++14/17/20）；CI 有 arm64 交叉编译 job |
 | QNX 7.1 aarch64le / x86_64 | SDP 7.1 的 qcc / q++（GCC 8.3 + LLVM libc++） | 用 qcc 交叉编译库与全部测试通过：aarch64le Release C++14/17/20 + Debug C++17，x86_64 Release C++17；需要 QNX 许可证，不进 CI |
 

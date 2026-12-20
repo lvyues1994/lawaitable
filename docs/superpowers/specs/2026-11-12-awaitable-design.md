@@ -1,5 +1,7 @@
 # awaitable 设计规格（v1）
 
+> 文中 coro 的提交、补丁和文件清单记录初版设计。当前版本与异常支持范围见 [README 的内嵌 coro 说明](../../../README.md#内嵌-coro)。
+
 - 日期：2026-11-12
 - 状态：设计已批准；§16 的 12 项于 2026-11-12 由用户确认按推荐答案定案（“同意你的推荐”）。本文是实现计划的输入，只定义规格，不含实现代码。
 - 仓库：`/workspace/awaitable`（分支 `main`）
@@ -151,7 +153,7 @@ docs/
 | `include/co2/detail/await_slot.hpp` | 64 B awaiter 槽，超过时退回堆分配 | — |
 | `include/co2/detail/awaitable.hpp` | `operator co_await` 查找（含 `__cpp_impl_coroutine` 分支）、`getAwaiter` | 02 |
 | `include/co2/detail/frame.hpp` | 帧布局、ramp（`runRamp`）、promise 要求检查 | 01、02 |
-| `include/co2/detail/move_only_function.hpp` | 测试夹具的 `callback.hpp` 和 storage_tests 要用。新层不使用 | — |
+| `include/co2/detail/move_only_function.hpp` | 测试夹具的 `callback.hpp`、`storage_tests` 以及 `channel::set_drop_handler` 使用 | — |
 | `include/co2/detail/over_aligned.hpp` | 超对齐分配（C++14 没有对齐版 `new`） | — |
 | `include/co2/detail/preprocessor.hpp` | 宏工具 | — |
 | `include/co2/detail/result_storage.hpp` | 值 / 异常的结果存储 | — |
@@ -475,7 +477,7 @@ public:
 
 - 父执行线程收到的取消，会转给 `||` / `&&` 的所有子执行线程。
 - 某个子线程决出结果后，其余子线程收到 `cancellation_type::all`，与 asio `wait_for_one` / `wait_for_one_success` / `wait_for_one_error` 的默认值相同（experimental/cancellation_condition.hpp:41-69）。
-- 两个子执行线程的入口帧嵌在组状态那一块内存里（`mem_tag::parallel_group`），不单独分配。组状态按引用计数释放：两个入口帧各一份、交付一份、每个在途的 emit 操作一份。所有对子执行线程的 emit（父取消转发、决出结果后的取消）都先 `dispatch` 到组的 executor，这与 co_spawn 取消桥的 `spawn_cancellation_handler` 语义相同。（2026-11-13 验收修订第 2 项）
+- 两个子执行线程的入口帧嵌在组状态那一块内存里（`mem_tag::parallel_group`），不单独分配。组状态按引用计数释放：两个入口帧各一份、交付一份、每个在途的 emit 操作一份。所有对子执行线程的 emit（父取消转发、决出结果后的取消）都先 `dispatch` 到组的 executor，这与 co_spawn 取消桥的 `spawn_cancellation_handler` 语义相同；因此在多线程 `thread_pool` 上使用 `||` / `&&`（以及带关联取消 slot 的 `co_spawn`）时，协程须绑定 `aw::strand`（违反为契约违规）。（2026-11-13 验收修订第 2 项）
 
 ### 6.4 stop_token 适配器
 
@@ -561,8 +563,8 @@ public:
 template <class Token, class... Signatures> struct async_result;   // 定制点
 template <class Token, class Signature, class Initiation, class... Args>
 auto async_initiate(Initiation&& init, Token& token, Args&&... args);
-template <class T, class Default = void> struct associated_executor;          // T::executor_type / get_executor()
-template <class T, class Default = cancellation_slot> struct associated_cancellation_slot;
+template <class T, class Default> struct associated_executor;                 // T::executor_type / get_executor()
+template <class T> struct associated_cancellation_slot;
 template <class Executor, class H> auto bind_executor(Executor const&, H&&);
 template <class H> auto bind_cancellation_slot(cancellation_slot, H&&);
 ```
@@ -910,7 +912,7 @@ asio 版本是 `190a8d8`。
    - lambda 或嵌套函数里；
    - 协程体自己的 `switch` 里，这一条会编译报错（core D12，有 compile-fail 测试）。
 3. **`CO2_AWAIT` 的位置**只能是语句或赋值右侧，一行一个（core D3）。表达式里含 lambda 时，用 `CO2_AWAIT_AS(T, e)`。
-4. **临时对象。** awaitable 表达式里的临时对象活不过挂起点（core D10）。`use_awaitable` 的 awaiter 会 decay 复制所有参数，所以临时对象是安全的；需要传引用时显式用 `std::ref`。
+4. **临时对象。** awaitable 表达式里的临时对象活不过挂起点（core D10）。`use_awaitable` 的 awaiter 会 decay 复制所有参数，所以临时对象是安全的；需要传引用时显式用 `std::ref`。`async_generator` 中对左值执行 `CO2_YIELD(x)` 只借用 `x` 的地址而不复制，因此若 `x` 是临时容器的子对象（如 `make_vec()[0]`），必须写成 `CO2_YIELD(std::move(make_vec()[0]))` 使其移入生成器帧内存储。
 5. **lambda 协程**只能用无捕获 lambda。捕获的值改成参数，写进捕获列表。
 6. **成员函数协程**用 `CO2_BEG_MEMBER`，体内用 `self` 代替 `this`（core D13）。
 7. **宏参数上限**：捕获最多 8 个；局部列表和 `CO2_RETURN` 的表达式里，顶层逗号总数不超过 64（core D14）。

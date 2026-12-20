@@ -9,7 +9,7 @@ AW_CXX=${AW_CXX:-/workspace/zigbin/zig-c++}
 AW_CXX_ASAN=${AW_CXX_ASAN:-/workspace/zigbin/clang20++}
 # asio 对照组（tests/asio_parity）；设为空字符串可跳过。
 AW_ASIO_ROOT=${AW_ASIO_ROOT-/workspace/asio}
-export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
+export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
 configs=("$@")
 if [ ${#configs[@]} -eq 0 ]; then

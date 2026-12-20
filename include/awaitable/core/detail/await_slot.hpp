@@ -69,8 +69,14 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     }
 
     // 类型已知的复位：await 正常结束时生成的代码知道 awaiter 的类型，直接析构，不经函数
-    // 指针。前置条件：槽里是一个 T。
-    template <class T> void resetAs() noexcept { resetAsImpl<T>(NeedsNoDestroy<T>{}); }
+    // 指针。前置条件：槽里是一个 T。内联且平凡析构时直接空操作，不必先 get<T>()。
+    template <class T> void resetAs() noexcept { resetAsNoArg<T>(NeedsNoDestroy<T>{}); }
+
+    // 同上，调用方手里已经有 emplace() / get() 返回的那个对象时，直接析构它，不再从
+    // 存储重新求一次指针。
+    template <class T> void resetAs(T& object) noexcept {
+        resetAsImpl<T>(object, NeedsNoDestroy<T>{});
+    }
 
   private:
     using Destroy = void (*)(void*);
@@ -82,12 +88,26 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
         std::integral_constant<bool, AwaitSlotInline<Capacity, T>::value &&
                                          std::is_trivially_destructible<T>::value>;
 
-    template <class T> void resetAsImpl(std::true_type) noexcept {}
+    template <class T> void resetAsNoArg(std::true_type) noexcept {}
 
-    template <class T> void resetAsImpl(std::false_type) noexcept {
+    template <class T> void resetAsNoArg(std::false_type) noexcept {
+        resetAsImpl<T>(get<T>(), std::false_type{});
+    }
+
+    template <class T> void resetAsImpl(T&, std::true_type) noexcept {}
+
+    template <class T> void resetAsImpl(T& object, std::false_type) noexcept {
         assert(destroy == &destroyObject<T>);
         destroy = nullptr;
-        destroyImpl<T>(storage, InlineTag<T>{});
+        destroyKnown(object, InlineTag<T>{});
+    }
+
+    template <class T> static void destroyKnown(T& object, std::true_type) noexcept {
+        object.~T();
+    }
+
+    template <class T> static void destroyKnown(T& object, std::false_type) noexcept {
+        HeapObject<T>::destroy(std::addressof(object));
     }
 
     template <class T> void registerDestroy(std::true_type) noexcept {}
@@ -102,21 +122,27 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
 
     template <class T>
     static void destroyImpl(void* const slot, std::true_type) noexcept {
-        static_cast<T*>(slot)->~T();
+        ::co2::detail::launderPointer(static_cast<T*>(slot))->~T();
     }
 
     template <class T>
     static void destroyImpl(void* const slot, std::false_type) noexcept {
-        HeapObject<T>::destroy(*static_cast<T**>(slot));
+        HeapObject<T>::destroy(*::co2::detail::launderPointer(static_cast<T**>(slot)));
     }
 
+    // 登记析构与 placement new 在同一个完整表达式里（codex5#4）：T 的移动 / 复制构造函数
+    // 若带默认实参，那个临时对象在完整表达式末尾、awaiter 构造好之后才析构，它抛出时槽
+    // 必须已经知道怎么销毁 awaiter。构造本身抛出时登记不会求值。
     template <class T, class Value> T& emplaceImpl(Value&& value, std::true_type) {
-        auto* const result =
-            ::new (static_cast<void*>(storage)) T(std::forward<Value>(value));
-        registerDestroy<T>(NeedsNoDestroy<T>{});
+        T* result;
+        static_cast<void>(
+            (static_cast<void>(result = ::new (static_cast<void*>(storage))
+                                   T(std::forward<Value>(value))),
+             registerDestroy<T>(NeedsNoDestroy<T>{})));
         return *result;
     }
 
+    // 同样的临时对象出现在 HeapObject::create 里，由它自己的守卫处理。
     template <class T, class Value> T& emplaceImpl(Value&& value, std::false_type) {
         auto* const object = HeapObject<T>::create(std::forward<Value>(value));
         ::new (static_cast<void*>(storage)) T* {object};
@@ -125,19 +151,19 @@ template <std::size_t Capacity = CO2_AWAIT_STORAGE_SIZE> struct AwaitSlot {
     }
 
     template <class T> T* pointer(std::true_type) noexcept {
-        return reinterpret_cast<T*>(storage);
+        return ::co2::detail::launderPointer(reinterpret_cast<T*>(storage));
     }
 
     template <class T> T* pointer(std::false_type) noexcept {
-        return *reinterpret_cast<T**>(storage);
+        return *::co2::detail::launderPointer(reinterpret_cast<T**>(storage));
     }
 
     template <class T> T const* pointer(std::true_type) const noexcept {
-        return reinterpret_cast<T const*>(storage);
+        return ::co2::detail::launderPointer(reinterpret_cast<T const*>(storage));
     }
 
     template <class T> T const* pointer(std::false_type) const noexcept {
-        return *reinterpret_cast<T* const*>(storage);
+        return *::co2::detail::launderPointer(reinterpret_cast<T* const*>(storage));
     }
 
     alignas(std::max_align_t) unsigned char storage[Capacity];

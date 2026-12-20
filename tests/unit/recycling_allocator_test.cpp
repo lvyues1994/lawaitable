@@ -126,6 +126,15 @@ void markers() {
     AW_CHECK(!aw::detail::unwinding());
 }
 
+void overAlignedAllocationsAreAlignedAndBypassCache() {
+    aw::detail::thread_context context;
+    for (int i = 0; i != 8; ++i) {
+        void* p = recycling_allocate(mem_tag::parallel_group, 128U, 64U);
+        AW_CHECK((reinterpret_cast<std::size_t>(p) & 63U) == 0U);
+        recycling_deallocate(mem_tag::parallel_group, p, 128U, 64U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -138,5 +147,6 @@ int main() {
     contextExitFreesCachedBlocks();
     blockFreedOnOtherThreadKindStillValid();
     markers();
+    overAlignedAllocationsAreAlignedAndBypassCache();
     return 0;
 }

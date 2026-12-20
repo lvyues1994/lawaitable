@@ -29,12 +29,23 @@ namespace detail {
 
 template <class Handler, class Error, class Signature> class redirect_error_handler;
 
-template <class Handler, class Error, class... Ts> class redirect_error_handler<Handler, Error, void(Ts...)> {
+template <class Handler, class Error, class... Ts>
+class redirect_error_handler<Handler, Error, void(Ts...)> {
   public:
     template <class H>
     redirect_error_handler(H&& h, Error* target) : handler_(std::forward<H>(h)), target_{target} {}
 
     void operator()(Error error, Ts... args) {
+        *target_ = std::move(error);
+        handler_(std::move(args)...);
+    }
+
+    template <class H = Handler,
+              typename std::enable_if<
+                  std::is_same<void, decltype(static_cast<void>(
+                                         std::declval<H const&>()(std::declval<Ts>()...)))>::value,
+                  int>::type = 0>
+    void operator()(Error error, Ts... args) const {
         *target_ = std::move(error);
         handler_(std::move(args)...);
     }
@@ -45,6 +56,10 @@ template <class Handler, class Error, class... Ts> class redirect_error_handler<
     Handler handler_;
     Error* target_;
 };
+
+template <class Handler, class Error, class Signature>
+struct has_pinned_executor<redirect_error_handler<Handler, Error, Signature>>
+    : has_pinned_executor<Handler> {};
 
 template <class Initiation, class Error, class Signature> struct redirect_error_initiation {
     Initiation init;
@@ -62,7 +77,7 @@ template <class Token, class Error, class... Ts>
 struct async_result<redirect_error_t<Token, Error>, void(Error, Ts...)> {
     template <class Initiation, class RawToken, class... Args>
     static auto initiate(Initiation&& init, RawToken&& token, Args&&... args) {
-        return async_initiate<Token, void(Ts...)>(
+        return async_initiate<detail::forward_like_t<RawToken, Token>, void(Ts...)>(
             detail::redirect_error_initiation<typename std::decay<Initiation>::type, Error, void(Ts...)>{
                 std::forward<Initiation>(init), token.target_},
             token.token_, std::forward<Args>(args)...);

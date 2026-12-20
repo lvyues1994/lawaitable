@@ -1,12 +1,12 @@
 #pragma once
 
-#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <type_traits>
 #include <utility>
 
+#include "co2/completion.hpp"
 #include "co2/contract.hpp"
 #include "co2/coroutine_handle.hpp"
 #include "co2/detail/late_init.hpp"
@@ -25,6 +25,9 @@
 // 的 JoinHandle 析构只是销毁帧。
 //
 // 完成时等待中的协程在完成线程上被对称转移恢复（标准行为）；join() 阻塞调用线程。
+//
+// 三种完成方式：在协程里等待 JoinHandle 时，被 spawn 的 Task 出错或已停止，等待它的
+// 协程以同样的结果结束；join() 对已停止返回空的 optional，出错时抛出。
 
 namespace co2 {
 
@@ -40,7 +43,7 @@ struct JoinCompletion {
     JoinState* state;
 
     explicit JoinCompletion(JoinState& state_) noexcept
-        : header{&noopDestroy, &complete, false, false}, state{&state_} {}
+        : header{&noopDestroy, &complete, FrameState::suspended}, state{&state_} {}
 
     coroutine_handle<> handle() noexcept {
         return coroutine_handle<>::from_address(&header);
@@ -65,11 +68,9 @@ struct JoinState {
     std::condition_variable completed;
     coroutine_handle<> waiter;
     coroutine_handle<> detachedFrame;
-    bool ready{}; // 受 mutex 保护
-    // ready 的无锁副本（锁内以 release 写入）：join() 在 Task 已完成时不必拿锁。释放
-    // state 的一方（reset）仍然先拿锁，所以完成方放开锁之前 state 不会被销毁。
-    std::atomic<bool> readyHint{false};
+    bool ready{};
     bool detached{};
+    bool activeConsumer{}; // join() 或 co_await 正在等待或正在读取结果
     stop_source source;
     // stop_callback 不可移动，用 LateInit（与 WhenAllState 一致）而不是 ResultStorage：
     // 后者的移动构造对它无法实例化。必须晚于 source 构造、先于它析构。
@@ -86,7 +87,6 @@ inline FrameHeader* JoinCompletion::complete(FrameHeader* const header) {
         // 在锁内通知：JoinHandle 一旦看到 ready 就可能释放 state。
         std::lock_guard<std::mutex> lock{state->mutex};
         state->ready = true;
-        state->readyHint.store(true, std::memory_order_release);
         waiter = state->waiter;
         state->waiter = nullptr;
         destroyNow = state->detached;
@@ -102,22 +102,52 @@ inline FrameHeader* JoinCompletion::complete(FrameHeader* const header) {
 
 struct JoinHandleAccess;
 
+struct JoinConsumerRelease {
+    JoinState* state;
+    ~JoinConsumerRelease() {
+        if (state == nullptr) return;
+        std::lock_guard<std::mutex> lock{state->mutex};
+        state->activeConsumer = false;
+    }
+};
+
 // 等待 JoinHandle：不拥有任何东西。就绪判断放在 await_suspend 里，只拿一次锁。
+// 记任务帧，不记 JoinHandle 里 Task 成员的地址：借用等待挂起期间 JoinHandle 被移动
+// （新旧都活着）时，帧不动，等待者照样取得到结果。
 template <class T> struct JoinAwaiter {
     JoinState* state;
-    Task<T>* task;
+    coroutine_handle<TaskPromise<T>> frame;
 
     bool await_ready() const noexcept { return false; }
 
     bool await_suspend(coroutine_handle<> const awaiting) noexcept {
         std::lock_guard<std::mutex> lock{state->mutex};
+        CO2_CONTRACT_CHECK(not state->activeConsumer);
+        state->activeConsumer = true;
         if (state->ready) return false;
-        CO2_CONTRACT_CHECK(not state->waiter);
         state->waiter = awaiting;
         return true;
     }
 
-    T await_resume() { return TaskAccess::takeResult(*task); }
+    T await_resume() { return take(); }
+
+    // 被 spawn 的 Task 出错或已停止：等待它的协程以同样的结果结束。
+    Completion await_completion() noexcept {
+        auto completion = TaskAccess::completionOfFrame(frame);
+        if (not completion.isValue()) {
+            std::lock_guard<std::mutex> lock{state->mutex};
+            state->activeConsumer = false;
+        }
+        return completion;
+    }
+
+  private:
+    TakenValue<T> take() {
+        JoinConsumerRelease release{state};
+        return TaskAccess::takeForwardedResultOf(frame);
+    }
+
+    friend struct ::co2::JoinHandle<T>;
 };
 
 } // namespace detail
@@ -163,15 +193,19 @@ template <class T> struct JoinHandle {
         return state->source.get_token();
     }
 
-    // 阻塞到 Task 完成并取走结果（只可一次）。在 scheduler
-    // 的工作线程上调用会占住该线程。
-    T join() {
+    // 阻塞到 Task 完成并取走结果（只可一次）。返回值与 syncWait 同形：结果放在
+    // co2::optional 里，空表示已停止，Task 的异常在这里重抛。在 scheduler 的工作线程上
+    // 调用会占住该线程。
+    detail::RootResult<T> join() {
         CO2_CONTRACT_CHECK(state != nullptr);
-        if (not state->readyHint.load(std::memory_order_acquire)) {
+        {
             std::unique_lock<std::mutex> lock{state->mutex};
+            CO2_CONTRACT_CHECK(not state->activeConsumer);
+            state->activeConsumer = true;
             state->completed.wait(lock, [this] { return state->ready; });
         }
-        return detail::TaskAccess::takeResult(task);
+        detail::JoinConsumerRelease release{state};
+        return detail::TaskAccess::takeRootResult(task);
     }
 
     // ---- 等待：右值时 JoinHandle 本身是 awaiter（拥有），左值时借用 ----
@@ -182,7 +216,9 @@ template <class T> struct JoinHandle {
         return awaiter().await_suspend(awaiting);
     }
 
-    T await_resume() { return awaiter().await_resume(); }
+    T await_resume() { return awaiter().take(); }
+
+    Completion await_completion() noexcept { return awaiter().await_completion(); }
 
     detail::JoinAwaiter<T> operator_co_await() & noexcept { return awaiter(); }
 
@@ -192,25 +228,20 @@ template <class T> struct JoinHandle {
 
     detail::JoinAwaiter<T> awaiter() noexcept {
         CO2_CONTRACT_CHECK(state != nullptr);
-        return detail::JoinAwaiter<T>{state, &task};
+        return detail::JoinAwaiter<T>{state, detail::TaskAccess::frameOf(task)};
     }
 
     void reset() noexcept {
         if (state == nullptr) return;
-        // 已完成（最常见：join 之后析构）时只拿一次锁：完成方在锁内置 ready，等它放开
-        // 锁之后才能释放 state。
+        // Task 还没完成才请求停止——已经完成就没有可停止的东西。请求必须在锁外：回调可能
+        // 同步把 Task 推到完成，而 complete() 需要拿这把锁。
+        if (not isReady()) state->source.request_stop();
         auto destroyNow = false;
         {
             std::lock_guard<std::mutex> lock{state->mutex};
-            destroyNow = state->ready;
-        }
-        if (not destroyNow) {
-            // Task 还没完成才请求停止——已经完成就没有可停止的东西。请求必须在锁外：回调
-            // 可能同步把 Task 推到完成，而 complete() 需要拿这把锁。
-            state->source.request_stop();
-            std::lock_guard<std::mutex> lock{state->mutex};
-            // 借用本 handle 的等待者还挂着：销毁 handle 会让它恢复时访问已销毁的对象。
-            CO2_CONTRACT_CHECK(not state->waiter);
+            // 借用本 handle 的等待者（co_await 或 join()）仍在等待或取结果：此时销毁
+            // handle 会让对方访问已销毁的对象。
+            CO2_CONTRACT_CHECK(not state->waiter && not state->activeConsumer);
             if (state->ready) {
                 destroyNow = true;
             } else {
